@@ -4,6 +4,7 @@ import {
   browserSessionPersistence,
   createUserWithEmailAndPassword,
   deleteUser,
+  sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
 } from 'firebase/auth';
@@ -48,7 +49,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
   const [showRegConfirm, setShowRegConfirm] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
 
   useEffect(() => {
     if (initialRefCode) {
@@ -85,9 +88,38 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
     }
   };
 
+  const handleResetPassword = async () => {
+    setErrorMsg('');
+    setInfoMsg('');
+    const email = loginEmail.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      setErrorMsg('Enter your Gmail address above first to receive a password reset link.');
+      return;
+    }
+    setResetBusy(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+      setInfoMsg(
+        `Password reset link sent to ${email}. Check your Gmail inbox (and Spam folder), set your password, then log in.`
+      );
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/user-not-found') {
+        setErrorMsg('No account found for this Gmail. Please switch to Register to create your account.');
+      } else if (code === 'auth/too-many-requests') {
+        setErrorMsg('Too many reset requests. Please wait a few minutes before trying again.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to send password reset email.');
+      }
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setInfoMsg('');
 
     const email = loginEmail.trim().toLowerCase();
     if (!email || !email.includes('@')) {
@@ -168,7 +200,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
         code === 'auth/wrong-password' ||
         code === 'auth/user-not-found'
       ) {
-        setErrorMsg('Invalid Gmail or password.');
+        setErrorMsg(
+          'Invalid Gmail or password. If you created your account in the Android app or with Google, tap "Forgot / Set Password?" below (or Register if new).'
+        );
+      } else if (code === 'auth/too-many-requests') {
+        setErrorMsg('Too many login attempts. Please wait a few minutes or use "Forgot / Set Password?" below.');
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Unable to log in.');
       }
@@ -375,6 +411,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
               onClick={() => {
                 setMode('login');
                 setErrorMsg('');
+                setInfoMsg('');
               }}
               className={`py-3 text-sm font-bold rounded-2xl transition-all text-center ${
                 mode === 'login'
@@ -389,6 +426,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
               onClick={() => {
                 setMode('register');
                 setErrorMsg('');
+                setInfoMsg('');
               }}
               className={`py-3 text-sm font-bold rounded-2xl transition-all text-center ${
                 mode === 'register'
@@ -404,6 +442,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
             {errorMsg && (
               <div className="mb-5 rounded-2xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700">
                 {errorMsg}
+              </div>
+            )}
+            {infoMsg && (
+              <div className="mb-5 rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs font-medium text-emerald-800">
+                {infoMsg}
               </div>
             )}
 
@@ -452,15 +495,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
                   </div>
                 </div>
 
-                <label className="flex items-center gap-2.5 cursor-pointer select-none pt-1">
-                  <input
-                    type="checkbox"
-                    checked={rememberPassword}
-                    onChange={(e) => setRememberPassword(e.target.checked)}
-                    className="w-4 h-4 rounded border-slate-300 accent-[#D99B00]"
-                  />
-                  <span className="text-xs font-medium text-slate-600">{t.rememberPassword}</span>
-                </label>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberPassword}
+                      onChange={(e) => setRememberPassword(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 accent-[#D99B00]"
+                    />
+                    <span className="text-xs font-medium text-slate-600">{t.rememberPassword}</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={handleResetPassword}
+                    className="text-xs font-bold text-[#B45309] hover:text-slate-900 underline-offset-2 hover:underline disabled:opacity-50"
+                  >
+                    {resetBusy ? 'Sending...' : t.forgotPassword}
+                  </button>
+                </div>
 
                 <button
                   type="submit"

@@ -10,6 +10,7 @@ type TranslationDict = {
   passwordPlaceholder: string;
   confirmPasswordLabel: string;
   rememberPassword: string;
+  forgotPassword: string;
   countryLabel: string;
   inviteCodeLabel: string;
   inviteCodePlaceholder: string;
@@ -64,6 +65,7 @@ const EN: TranslationDict = {
   passwordPlaceholder: 'Minimum 6 characters',
   confirmPasswordLabel: 'Confirm password',
   rememberPassword: 'Remember password',
+  forgotPassword: 'Forgot / Set Password?',
   countryLabel: 'Country & Currency',
   inviteCodeLabel: 'Invite code',
   inviteCodePlaceholder: 'Enter invitation code',
@@ -118,6 +120,7 @@ const BN: TranslationDict = {
   passwordPlaceholder: 'সর্বনিম্ন ৬ অক্ষর',
   confirmPasswordLabel: 'পাসওয়ার্ড নিশ্চিত করুন',
   rememberPassword: 'পাসওয়ার্ড মনে রাখুন',
+  forgotPassword: 'পাসওয়ার্ড ভুলে গেছেন / রিসেট?',
   countryLabel: 'দেশ ও মুদ্রা',
   inviteCodeLabel: 'ইনভাইট কোড',
   inviteCodePlaceholder: 'ইনভাইট কোড লিখুন',
@@ -172,6 +175,7 @@ const HI: TranslationDict = {
   passwordPlaceholder: 'न्यूनतम 6 अक्षर',
   confirmPasswordLabel: 'पासवर्ड की पुष्टि करें',
   rememberPassword: 'पासवर्ड याद रखें',
+  forgotPassword: 'पासवर्ड भूल गए / रीसेट करें?',
   countryLabel: 'देश और मुद्रा',
   inviteCodeLabel: 'आमंत्रण कोड',
   inviteCodePlaceholder: 'आमंत्रण कोड दर्ज करें',
