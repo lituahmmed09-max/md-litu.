@@ -11,7 +11,7 @@ import {
 } from 'firebase/firestore';
 import { Check, Copy, Search, Share2, Users, X } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { formatCurrency, formatLocalTime } from '../lib/constants';
+import { formatCurrency, formatLocalTime, normalizeUserProfile } from '../lib/constants';
 import { getTranslations } from '../lib/i18n';
 import type {
   CommissionRecord,
@@ -41,11 +41,12 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
   const inviteUrl = `${window.location.origin}${window.location.pathname}?ref=${user.inviteCode}`;
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    const uid = user?.uid || auth.currentUser?.uid;
+    if (!auth.currentUser || !uid) return;
     const unsubRef = onSnapshot(
       query(
         collection(db, 'referrals'),
-        where('referrerUid', '==', user.uid),
+        where('referrerUid', '==', uid),
         orderBy('createdAt', 'desc'),
         limit(200)
       ),
@@ -56,7 +57,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
     const unsubComm = onSnapshot(
       query(
         collection(db, 'commissions'),
-        where('referrerUid', '==', user.uid),
+        where('referrerUid', '==', uid),
         orderBy('createdAt', 'desc'),
         limit(100)
       ),
@@ -68,7 +69,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
       unsubRef();
       unsubComm();
     };
-  }, [user.uid]);
+  }, [user?.uid]);
 
   // Auto-claim pending referral commissions safely into the user's own wallet
   useEffect(() => {
@@ -86,7 +87,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
             if (!cSnap.exists() || !uSnap.exists()) return;
             const cData = cSnap.data() as CommissionRecord;
             if (cData.status !== 'pending') return;
-            const uData = uSnap.data() as UserProfile;
+            const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
 
             const now = new Date().toISOString();
             const nextBal = Number((uData.balance + cData.amount).toFixed(2));

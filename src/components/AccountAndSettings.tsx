@@ -49,7 +49,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
 }) => {
   const t = getTranslations(language);
   const secondaryLang = getSecondaryLanguageForCountry(user.country);
-  const isOwner = user.email.toLowerCase() === OWNER_EMAIL.toLowerCase() || user.role === 'SUPER_ADMIN';
+  const isOwner = (user.email || '').toLowerCase() === OWNER_EMAIL.toLowerCase() || user.role === 'SUPER_ADMIN';
 
   const [section, setSection] = useState<'overview' | 'settings' | 'support'>(initialView);
   useEffect(() => {
@@ -57,7 +57,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
   }, [initialView]);
 
   // Settings Center state
-  const [nickname, setNickname] = useState(user.nickname);
+  const [nickname, setNickname] = useState(user.nickname || 'Player');
   const [selectedAvatar, setSelectedAvatar] = useState(user.avatarUrl || AVATAR_PRESETS[0].url);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -78,16 +78,17 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
   const [myTickets, setMyTickets] = useState<SupportRequest[]>([]);
 
   useEffect(() => {
-    setNickname(user.nickname);
+    setNickname(user.nickname || 'Player');
     setSelectedAvatar(user.avatarUrl || AVATAR_PRESETS[0].url);
   }, [user.avatarUrl, user.nickname]);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    const uid = user?.uid || auth.currentUser?.uid;
+    if (!auth.currentUser || !uid) return;
     const unsub = onSnapshot(
       query(
         collection(db, 'supportRequests'),
-        where('uid', '==', user.uid),
+        where('uid', '==', uid),
         orderBy('createdAt', 'desc'),
         limit(25)
       ),
@@ -95,7 +96,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
       (err) => handleFirestoreError(err, OperationType.LIST, 'supportRequests')
     );
     return () => unsub();
-  }, [user.uid]);
+  }, [user?.uid]);
 
   const handleCopyUid = async () => {
     try {

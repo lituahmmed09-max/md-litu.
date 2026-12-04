@@ -31,6 +31,7 @@ import {
   formatCurrency,
   generateNumericUid,
   generateUserInviteCode,
+  normalizeUserProfile,
   OWNER_EMAIL,
 } from './lib/constants';
 import { getSecondaryLanguageForCountry, getTranslations } from './lib/i18n';
@@ -105,10 +106,14 @@ function RwinWorkspace() {
       userRef,
       async (snap) => {
         if (snap.exists()) {
-          const data = snap.data() as UserProfile;
-          setUserProfile(data);
-          if (data.language) {
-            setLanguage(data.language);
+          const normalized = normalizeUserProfile(
+            firebaseUser.uid,
+            snap.data() as Record<string, unknown>,
+            firebaseUser.email || ''
+          );
+          setUserProfile(normalized);
+          if (normalized.language) {
+            setLanguage(normalized.language);
           }
           setProfileLoading(false);
         } else {

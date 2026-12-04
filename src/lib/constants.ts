@@ -2,6 +2,7 @@ import type {
   CountryCode,
   PlatformCountryConfig,
   PlatformGlobalConfig,
+  UserProfile,
   WingoColor,
   WingoInterval,
   WingoSize,
@@ -301,29 +302,43 @@ export function getLocalDateString(country: CountryCode, date: Date = new Date()
   return `${y}-${m}-${d}`;
 }
 
-export function formatLocalTime(iso: string, country: CountryCode): string {
+export function safeToDate(val: unknown): Date {
+  if (!val) return new Date();
+  if (val instanceof Date) return val;
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate();
+  }
+  if (typeof val === 'object' && val !== null && 'seconds' in val && typeof (val as { seconds: number }).seconds === 'number') {
+    return new Date((val as { seconds: number }).seconds * 1000);
+  }
+  const d = new Date(val as string | number);
+  return Number.isNaN(d.getTime()) ? new Date() : d;
+}
+
+export function formatLocalTime(iso: unknown, country: CountryCode): string {
   try {
-    const d = new Date(iso);
+    const d = safeToDate(iso);
     return (
       new Intl.DateTimeFormat('en-GB', {
-        timeZone: getTimezone(country),
+        timeZone: getTimezone(country === 'IN' ? 'IN' : 'BD'),
         month: 'short',
         day: '2-digit',
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
         hour12: false,
-      }).format(d) + ` ${getTimezoneLabel(country)}`
+      }).format(d) + ` ${getTimezoneLabel(country === 'IN' ? 'IN' : 'BD')}`
     );
   } catch {
-    return iso;
+    return String(iso || '');
   }
 }
 
-export function formatCurrency(amount: number, country: CountryCode): string {
-  const sym = getCurrencySymbol(country);
-  const formatted = Number(amount || 0).toLocaleString('en-US', {
-    minimumFractionDigits: amount % 1 === 0 ? 0 : 2,
+export function formatCurrency(amount: number | undefined | null, country: CountryCode): string {
+  const safeAmt = Number(amount || 0);
+  const sym = getCurrencySymbol(country === 'IN' ? 'IN' : 'BD');
+  const formatted = safeAmt.toLocaleString('en-US', {
+    minimumFractionDigits: safeAmt % 1 === 0 ? 0 : 2,
     maximumFractionDigits: 2,
   });
   return `${sym}${formatted}`;
@@ -406,3 +421,62 @@ export function generate20CharPromoCode(): string {
   }
   return out;
 }
+
+export function normalizeUserProfile(
+  docId: string,
+  raw: Record<string, unknown>,
+  fallbackEmail = ''
+): UserProfile {
+  const uid = String(raw.uid || docId || '');
+  const email = String(raw.email || fallbackEmail || '').toLowerCase();
+  const isOwner = email === OWNER_EMAIL.toLowerCase() || raw.role === 'SUPER_ADMIN';
+  const country: CountryCode = raw.country === 'IN' ? 'IN' : 'BD';
+  const currency = country === 'IN' ? 'INR' : 'BDT';
+
+  let fallbackNumeric = String(raw.numericUid || raw.publicUid || raw.uidNumber || raw.memberId || '');
+  if (!/^[0-9]{7,12}$/.test(fallbackNumeric)) {
+    let h = 0;
+    for (let i = 0; i < uid.length; i++) {
+      h = (h * 31 + uid.charCodeAt(i)) >>> 0;
+    }
+    fallbackNumeric = String(1000000 + (h % 8999999));
+  }
+
+  const inviteCode = String(raw.inviteCode || raw.referralCode || `RW${fallbackNumeric.slice(-6)}`).toUpperCase();
+  const rawNickname = String(
+    raw.nickname || raw.displayName || raw.name || (email ? email.split('@')[0] : '') || 'Player'
+  ).trim();
+  const nickname = (rawNickname.length >= 2 ? rawNickname : `RWIN${fallbackNumeric.slice(-4)}`).slice(0, 40);
+
+  return {
+    uid,
+    numericUid: fallbackNumeric,
+    email,
+    nickname,
+    avatarUrl: typeof raw.avatarUrl === 'string' && raw.avatarUrl ? raw.avatarUrl : AVATAR_PRESETS[0].url,
+    country,
+    currency,
+    language: raw.language === 'BN' || raw.language === 'HI' || raw.language === 'EN' ? raw.language : 'EN',
+    role: isOwner ? 'SUPER_ADMIN' : 'user',
+    status: raw.status === 'suspended' ? 'suspended' : 'active',
+    inviteCode,
+    ...(raw.referredByUid ? { referredByUid: String(raw.referredByUid) } : {}),
+    ...(raw.referredByCode ? { referredByCode: String(raw.referredByCode) } : {}),
+    referralChain: Array.isArray(raw.referralChain) ? raw.referralChain.map(String) : [],
+    balance: Number(raw.balance ?? raw.walletBalance ?? 0) || 0,
+    vaultBalance: Number(raw.vaultBalance ?? raw.safeBalance ?? 0) || 0,
+    turnoverRequired: Number(raw.turnoverRequired ?? 0) || 0,
+    totalDeposit: Number(raw.totalDeposit ?? 0) || 0,
+    totalWithdraw: Number(raw.totalWithdraw ?? 0) || 0,
+    totalBet: Number(raw.totalBet ?? 0) || 0,
+    vipLevel: Math.min(10, Math.max(0, Number(raw.vipLevel ?? 0) || 0)),
+    dailyCheckInLastDate: typeof raw.dailyCheckInLastDate === 'string' ? raw.dailyCheckInLastDate : undefined,
+    dailyCheckInStreak: Number(raw.dailyCheckInStreak ?? 0) || 0,
+    todayWithdrawDate: typeof raw.todayWithdrawDate === 'string' ? raw.todayWithdrawDate : undefined,
+    todayWithdrawCount: Number(raw.todayWithdrawCount ?? 0) || 0,
+    savedAccounts: Array.isArray(raw.savedAccounts) ? raw.savedAccounts : [],
+    createdAt: safeToDate(raw.createdAt).toISOString(),
+    updatedAt: safeToDate(raw.updatedAt).toISOString(),
+  };
+}
+

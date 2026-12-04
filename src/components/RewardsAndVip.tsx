@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { doc, runTransaction } from 'firebase/firestore';
 import { Award, CheckCircle2, Gift, ShieldCheck, Ticket } from 'lucide-react';
 import { db } from '../lib/firebase';
-import { formatCurrency, getLocalDateString, VIP_TIERS } from '../lib/constants';
+import { formatCurrency, getLocalDateString, normalizeUserProfile, VIP_TIERS } from '../lib/constants';
 import { getTranslations } from '../lib/i18n';
 import type { LanguageCode, PlatformCountryConfig, PromoCode, UserProfile } from '../types/rwin';
 
@@ -53,7 +53,7 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
         const userRef = doc(db, 'users', user.uid);
         const uSnap = await tx.get(userRef);
         if (!uSnap.exists()) throw new Error('User not found.');
-        const uData = uSnap.data() as UserProfile;
+        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
 
         if (uData.dailyCheckInLastDate === todayStr) {
           throw new Error('Daily reward already claimed today.');
@@ -129,7 +129,7 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
         if (rSnap.exists()) throw new Error('You have already redeemed this gift code.');
         if (!uSnap.exists()) throw new Error('User profile not found.');
 
-        const uData = uSnap.data() as UserProfile;
+        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
         amountAwarded = uData.country === 'BD' ? pData.amountBD : pData.amountIN;
         if (amountAwarded <= 0) throw new Error('Invalid reward amount for your currency.');
 
@@ -187,7 +187,7 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
         const userRef = doc(db, 'users', user.uid);
         const uSnap = await tx.get(userRef);
         if (!uSnap.exists()) throw new Error('User not found.');
-        const uData = uSnap.data() as UserProfile;
+        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
 
         const now = new Date().toISOString();
         let nextMain = uData.balance;

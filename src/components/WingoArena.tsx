@@ -18,6 +18,7 @@ import {
   getColorsForNumber,
   getSizeForNumber,
   getUtcPeriodInfo,
+  normalizeUserProfile,
   VIP_TIERS,
   WINGO_MARKETS,
 } from '../lib/constants';
@@ -114,10 +115,11 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
   // Listen to user's own bets
   useEffect(() => {
-    if (!auth.currentUser) return;
+    const uid = user?.uid || auth.currentUser?.uid;
+    if (!auth.currentUser || !uid) return;
     const q = query(
       collection(db, 'bets'),
-      where('uid', '==', user.uid),
+      where('uid', '==', uid),
       orderBy('createdAt', 'desc'),
       limit(100)
     );
@@ -130,7 +132,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
       (err) => handleFirestoreError(err, OperationType.LIST, 'bets')
     );
     return () => unsub();
-  }, [user.uid]);
+  }, [user?.uid]);
 
   const roundsById = useMemo(() => {
     const map: Record<string, WingoRound> = {};
@@ -248,7 +250,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             const rSnap = await tx.get(roundRef);
             const uSnap = await tx.get(userRef);
             if (!uSnap.exists()) return null;
-            const uData = uSnap.data() as UserProfile;
+            const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
 
             const now = new Date().toISOString();
             let finalRound: WingoRound;
@@ -405,7 +407,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         const userRef = doc(db, 'users', user.uid);
         const uSnap = await tx.get(userRef);
         if (!uSnap.exists()) throw new Error('User profile not found.');
-        const uData = uSnap.data() as UserProfile;
+        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
 
         if (uData.balance < totalBetCost) {
           throw new Error('Insufficient wallet balance.');

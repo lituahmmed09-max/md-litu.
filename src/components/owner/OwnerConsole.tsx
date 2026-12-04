@@ -23,7 +23,7 @@ import {
   Users,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import { formatCurrency, formatLocalTime, getLocalDateString } from '../../lib/constants';
+import { formatCurrency, formatLocalTime, getLocalDateString, normalizeUserProfile } from '../../lib/constants';
 import { OwnerSubPanels } from './OwnerSubPanels';
 import type {
   AuditLog,
@@ -122,8 +122,13 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
     if (!auth.currentUser) return;
     const unsubs = [
       onSnapshot(
-        query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(250)),
-        (snap) => setUsers(snap.docs.map((d) => d.data() as UserProfile)),
+        query(collection(db, 'users'), limit(250)),
+        (snap) => {
+          const list = snap.docs
+            .map((d) => normalizeUserProfile(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+          setUsers(list);
+        },
         (err) => handleFirestoreError(err, OperationType.LIST, 'users')
       ),
       onSnapshot(
@@ -215,10 +220,10 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
       if (countryFilter !== 'ALL' && u.country !== countryFilter) return false;
       if (!q) return true;
       return (
-        u.nickname.toLowerCase().includes(q) ||
-        u.numericUid.includes(q) ||
-        u.email.toLowerCase().includes(q) ||
-        u.inviteCode.toLowerCase().includes(q)
+        (u.nickname || '').toLowerCase().includes(q) ||
+        (u.numericUid || '').includes(q) ||
+        (u.email || '').toLowerCase().includes(q) ||
+        (u.inviteCode || '').toLowerCase().includes(q)
       );
     });
   }, [countryFilter, userSearch, users]);
@@ -254,7 +259,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
         const uRef = doc(db, 'users', adjustUser.uid);
         const uSnap = await tx.get(uRef);
         if (!uSnap.exists()) return;
-        const uData = uSnap.data() as UserProfile;
+        const uData = normalizeUserProfile(adjustUser.uid, uSnap.data() as Record<string, unknown>, adjustUser.email);
         const nextBal = Math.max(0, Number((uData.balance + delta).toFixed(2)));
         const now = new Date().toISOString();
 
@@ -313,7 +318,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
         if (!dSnap.exists() || !uSnap.exists()) return;
         const dData = dSnap.data() as DepositOrder;
         if (dData.status !== 'pending') return;
-        const uData = uSnap.data() as UserProfile;
+        const uData = normalizeUserProfile(dep.uid, uSnap.data() as Record<string, unknown>);
 
         const now = new Date().toISOString();
         const nextBal = Number((uData.balance + customAmt).toFixed(2));
@@ -378,7 +383,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
       if (!wSnap.exists() || !uSnap.exists()) return;
       const wData = wSnap.data() as WithdrawalOrder;
       if (wData.status !== 'pending') return;
-      const uData = uSnap.data() as UserProfile;
+      const uData = normalizeUserProfile(wd.uid, uSnap.data() as Record<string, unknown>);
 
       const now = new Date().toISOString();
       tx.update(wdRef, { status: 'paid', updatedAt: now });
@@ -398,7 +403,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
       if (!wSnap.exists() || !uSnap.exists()) return;
       const wData = wSnap.data() as WithdrawalOrder;
       if (wData.status !== 'pending') return;
-      const uData = uSnap.data() as UserProfile;
+      const uData = normalizeUserProfile(wd.uid, uSnap.data() as Record<string, unknown>);
 
       const now = new Date().toISOString();
       const nextBal = Number((uData.balance + wData.amount).toFixed(2));

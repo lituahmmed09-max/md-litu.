@@ -87,6 +87,37 @@ service cloud.firestore {
       && data.updatedAt is string && data.updatedAt.size() <= 40;
     }
 
+    function isValidUserProfileUpdate(data) {
+      return (!('uid' in data) || (data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128))
+      && (!('numericUid' in data) || (data.numericUid is string && data.numericUid.size() >= 1 && data.numericUid.size() <= 40))
+      && (!('email' in data) || (data.email is string && data.email.size() >= 3 && data.email.size() <= 128))
+      && (!('nickname' in data) || (data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 60))
+      && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 500))
+      && (!('country' in data) || isValidCountry(data.country))
+      && (!('currency' in data) || isValidCurrency(data.currency))
+      && (!('language' in data) || data.language in ['EN', 'BN', 'HI'])
+      && (!('role' in data) || data.role in ['user', 'SUPER_ADMIN'])
+      && (!('status' in data) || data.status in ['active', 'suspended'])
+      && (!('inviteCode' in data) || (data.inviteCode is string && data.inviteCode.size() >= 1 && data.inviteCode.size() <= 40))
+      && (!('referredByUid' in data) || (data.referredByUid is string && data.referredByUid.size() <= 128))
+      && (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 20))
+      && (!('referralChain' in data) || (data.referralChain is list && data.referralChain.size() <= 3 && (data.referralChain.size() == 0 || data.referralChain[0] is string)))
+      && (!('balance' in data) || (data.balance is number && data.balance >= 0))
+      && (!('vaultBalance' in data) || (data.vaultBalance is number && data.vaultBalance >= 0))
+      && (!('turnoverRequired' in data) || (data.turnoverRequired is number && data.turnoverRequired >= 0))
+      && (!('totalDeposit' in data) || (data.totalDeposit is number && data.totalDeposit >= 0))
+      && (!('totalWithdraw' in data) || (data.totalWithdraw is number && data.totalWithdraw >= 0))
+      && (!('totalBet' in data) || (data.totalBet is number && data.totalBet >= 0))
+      && (!('vipLevel' in data) || (data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 10))
+      && (!('dailyCheckInLastDate' in data) || (data.dailyCheckInLastDate is string && data.dailyCheckInLastDate.size() <= 20))
+      && (!('dailyCheckInStreak' in data) || (data.dailyCheckInStreak is number && data.dailyCheckInStreak >= 0 && data.dailyCheckInStreak <= 3650))
+      && (!('todayWithdrawDate' in data) || (data.todayWithdrawDate is string && data.todayWithdrawDate.size() <= 20))
+      && (!('todayWithdrawCount' in data) || (data.todayWithdrawCount is number && data.todayWithdrawCount >= 0 && data.todayWithdrawCount <= 1000))
+      && (!('savedAccounts' in data) || (data.savedAccounts is list && data.savedAccounts.size() <= 10 && (data.savedAccounts.size() == 0 || data.savedAccounts[0] is map)))
+      && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 40) || data.createdAt is timestamp)
+      && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 40) || data.updatedAt is timestamp);
+    }
+
     function isValidInviteCode(data) {
       return data.keys().hasAll(['code', 'ownerUid', 'ownerNumericUid', 'active', 'createdAt'])
       && data.keys().hasOnly(['code', 'ownerUid', 'ownerNumericUid', 'referralChain', 'active', 'createdAt'])
@@ -324,20 +355,20 @@ service cloud.firestore {
         && incoming().status == 'active'
         && (incoming().role == 'user' || (request.auth.token.email == 'lituahmmed85@gmail.com' && incoming().role == 'SUPER_ADMIN'));
       allow update: if isValidId(uid)
-        && isValidUserProfile(incoming())
+        && isValidUserProfileUpdate(incoming())
         && (
           isAdmin() || (
             isOwner(uid)
-            && existing().status == 'active'
-            && incoming().uid == existing().uid
-            && incoming().numericUid == existing().numericUid
-            && incoming().email == existing().email
-            && incoming().country == existing().country
-            && incoming().currency == existing().currency
-            && incoming().role == existing().role
-            && incoming().status == existing().status
-            && incoming().inviteCode == existing().inviteCode
-            && incoming().createdAt == existing().createdAt
+            && (!('status' in existing()) || existing().status == 'active')
+            && (!('uid' in existing()) || incoming().uid == existing().uid)
+            && (!('numericUid' in existing()) || incoming().numericUid == existing().numericUid)
+            && (!('email' in existing()) || incoming().email == existing().email)
+            && (!('country' in existing()) || incoming().country == existing().country)
+            && (!('currency' in existing()) || incoming().currency == existing().currency)
+            && (!('role' in existing()) || incoming().role == existing().role)
+            && (!('status' in existing()) || incoming().status == existing().status)
+            && (!('inviteCode' in existing()) || incoming().inviteCode == existing().inviteCode)
+            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
             && (
               incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'avatarUrl', 'language', 'savedAccounts', 'updatedAt']) ||
               incoming().diff(existing()).affectedKeys().hasOnly([

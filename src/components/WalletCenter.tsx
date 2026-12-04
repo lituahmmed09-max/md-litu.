@@ -21,7 +21,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { formatCurrency, formatLocalTime, getLocalDateString } from '../lib/constants';
+import { formatCurrency, formatLocalTime, getLocalDateString, normalizeUserProfile } from '../lib/constants';
 import { getTranslations } from '../lib/i18n';
 import type {
   DepositOrder,
@@ -142,19 +142,20 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const [ledgerFilter, setLedgerFilter] = useState<string>('all');
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    const uid = user?.uid || auth.currentUser?.uid;
+    if (!auth.currentUser || !uid) return;
     const unsubDep = onSnapshot(
-      query(collection(db, 'deposits'), where('uid', '==', user.uid), orderBy('createdAt', 'desc'), limit(40)),
+      query(collection(db, 'deposits'), where('uid', '==', uid), orderBy('createdAt', 'desc'), limit(40)),
       (snap) => setDeposits(snap.docs.map((d) => d.data() as DepositOrder)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'deposits')
     );
     const unsubWd = onSnapshot(
-      query(collection(db, 'withdrawals'), where('uid', '==', user.uid), orderBy('createdAt', 'desc'), limit(40)),
+      query(collection(db, 'withdrawals'), where('uid', '==', uid), orderBy('createdAt', 'desc'), limit(40)),
       (snap) => setWithdrawals(snap.docs.map((d) => d.data() as WithdrawalOrder)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'withdrawals')
     );
     const unsubTx = onSnapshot(
-      query(collection(db, 'transactions'), where('uid', '==', user.uid), orderBy('createdAt', 'desc'), limit(80)),
+      query(collection(db, 'transactions'), where('uid', '==', uid), orderBy('createdAt', 'desc'), limit(80)),
       (snap) => setTransactions(snap.docs.map((d) => d.data() as WalletTransaction)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'transactions')
     );
@@ -163,7 +164,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       unsubWd();
       unsubTx();
     };
-  }, [user.uid]);
+  }, [user?.uid]);
 
   const savedAccountsForMethod = useMemo(() => {
     return (user.savedAccounts || []).filter((a) => a.method === selectedWithdrawMethod);
@@ -369,7 +370,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
         const userRef = doc(db, 'users', user.uid);
         const uSnap = await tx.get(userRef);
         if (!uSnap.exists()) throw new Error('User not found.');
-        const uData = uSnap.data() as UserProfile;
+        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
 
         const usedToday = uData.todayWithdrawDate === todayLocalDate ? uData.todayWithdrawCount || 0 : 0;
         if (usedToday >= maxDailyWithdrawals) {
