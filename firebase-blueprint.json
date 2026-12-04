@@ -1,0 +1,357 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered RWIN user profile, wallet balances, country settings, and referral metadata.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "numericUid": { "type": "string", "minLength": 7, "maxLength": 12, "pattern": "^[0-9]{7,12}$" },
+        "email": { "type": "string", "format": "email", "maxLength": 128 },
+        "nickname": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "maxLength": 300 },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "currency": { "type": "string", "enum": ["BDT", "INR"] },
+        "language": { "type": "string", "enum": ["EN", "BN", "HI"] },
+        "role": { "type": "string", "enum": ["user", "SUPER_ADMIN"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 20, "pattern": "^[A-Z0-9]+$" },
+        "referredByUid": { "type": "string", "maxLength": 128 },
+        "referredByCode": { "type": "string", "maxLength": 20 },
+        "referralChain": { "type": "array" },
+        "balance": { "type": "number" },
+        "vaultBalance": { "type": "number" },
+        "turnoverRequired": { "type": "number" },
+        "totalDeposit": { "type": "number" },
+        "totalWithdraw": { "type": "number" },
+        "totalBet": { "type": "number" },
+        "vipLevel": { "type": "integer" },
+        "dailyCheckInLastDate": { "type": "string", "maxLength": 20 },
+        "dailyCheckInStreak": { "type": "integer" },
+        "todayWithdrawDate": { "type": "string", "maxLength": 20 },
+        "todayWithdrawCount": { "type": "integer" },
+        "savedAccounts": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "numericUid", "email", "nickname", "country", "currency", "role", "status", "inviteCode", "balance", "vaultBalance", "turnoverRequired", "vipLevel", "createdAt", "updatedAt"]
+    },
+    "InviteCode": {
+      "title": "InviteCode",
+      "description": "Publicly verifiable invitation code mapped to referrer UID without PII.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 4, "maxLength": 20, "pattern": "^[A-Z0-9]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerNumericUid": { "type": "string", "maxLength": 12 },
+        "referralChain": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "ownerUid", "ownerNumericUid", "active", "createdAt"]
+    },
+    "ReferralRecord": {
+      "title": "ReferralRecord",
+      "description": "Direct referral link between referrer and referred user without sensitive PII.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredNumericUid": { "type": "string", "maxLength": 12 },
+        "referredNickname": { "type": "string", "maxLength": 40 },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "vipLevel": { "type": "integer" },
+        "totalCommission": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "referrerUid", "referredUid", "referredNumericUid", "referredNickname", "country", "vipLevel", "totalCommission", "createdAt"]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Global and country-specific platform settings, channels, limits, and rates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "updatedAt"]
+    },
+    "WingoRound": {
+      "title": "WingoRound",
+      "description": "WinGo game period result and owner outcome control.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "interval": { "type": "string", "enum": ["30s", "1m", "3m", "5m"] },
+        "periodId": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["open", "locked", "settled"] },
+        "lockedByOwner": { "type": "boolean" },
+        "number": { "type": "integer" },
+        "size": { "type": "string", "enum": ["BIG", "SMALL"] },
+        "colors": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "interval", "periodId", "status", "lockedByOwner", "number", "size", "colors", "updatedAt"]
+    },
+    "BetOrder": {
+      "title": "BetOrder",
+      "description": "User WinGo trade order and settlement record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericUid": { "type": "string", "maxLength": 12 },
+        "nickname": { "type": "string", "maxLength": 40 },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "currency": { "type": "string", "enum": ["BDT", "INR"] },
+        "interval": { "type": "string", "enum": ["30s", "1m", "3m", "5m"] },
+        "periodId": { "type": "string", "maxLength": 32 },
+        "roundId": { "type": "string", "maxLength": 64 },
+        "betType": { "type": "string", "enum": ["COLOR", "SIZE", "NUMBER"] },
+        "selection": { "type": "string", "maxLength": 16 },
+        "amount": { "type": "number" },
+        "fee": { "type": "number" },
+        "contractAmount": { "type": "number" },
+        "multiplier": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "won", "lost"] },
+        "payout": { "type": "number" },
+        "resultNumber": { "type": "integer" },
+        "resultSize": { "type": "string", "maxLength": 10 },
+        "resultColors": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "settledAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "numericUid", "nickname", "country", "currency", "interval", "periodId", "roundId", "betType", "selection", "amount", "fee", "contractAmount", "multiplier", "status", "payout", "createdAt"]
+    },
+    "DepositOrder": {
+      "title": "DepositOrder",
+      "description": "User deposit request awaiting Owner verification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNo": { "type": "string", "maxLength": 32 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericUid": { "type": "string", "maxLength": 12 },
+        "nickname": { "type": "string", "maxLength": 40 },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "currency": { "type": "string", "enum": ["BDT", "INR"] },
+        "method": { "type": "string", "enum": ["bkash", "nagad", "upi", "bank", "usdt"] },
+        "amount": { "type": "number" },
+        "usdAmount": { "type": "number" },
+        "txId": { "type": "string", "maxLength": 128 },
+        "receiptDataUrl": { "type": "string", "maxLength": 350000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "creditedAmount": { "type": "number" },
+        "adminNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderNo", "uid", "numericUid", "nickname", "country", "currency", "method", "amount", "txId", "status", "createdAt", "updatedAt"]
+    },
+    "WithdrawalOrder": {
+      "title": "WithdrawalOrder",
+      "description": "User withdrawal request processed by Owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNo": { "type": "string", "maxLength": 32 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericUid": { "type": "string", "maxLength": 12 },
+        "nickname": { "type": "string", "maxLength": 40 },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "currency": { "type": "string", "enum": ["BDT", "INR"] },
+        "method": { "type": "string", "enum": ["bkash", "nagad", "upi", "bank", "usdt"] },
+        "amount": { "type": "number" },
+        "usdAmount": { "type": "number" },
+        "accountNumber": { "type": "string", "maxLength": 128 },
+        "accountMeta": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["pending", "paid", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderNo", "uid", "numericUid", "nickname", "country", "currency", "method", "amount", "accountNumber", "status", "createdAt", "updatedAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable financial ledger record for user wallet changes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericUid": { "type": "string", "maxLength": 12 },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "currency": { "type": "string", "enum": ["BDT", "INR"] },
+        "type": { "type": "string", "enum": ["deposit", "withdraw", "withdraw_refund", "bet", "win", "daily_reward", "promo_code", "vault_in", "vault_out", "commission", "admin_adjust"] },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "title": { "type": "string", "maxLength": 160 },
+        "refId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "numericUid", "country", "currency", "type", "amount", "balanceAfter", "title", "createdAt"]
+    },
+    "PromoCode": {
+      "title": "PromoCode",
+      "description": "20-character gift/promo code created by Owner.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 6, "maxLength": 20, "pattern": "^[A-Z0-9]+$" },
+        "amountBD": { "type": "number" },
+        "amountIN": { "type": "number" },
+        "country": { "type": "string", "enum": ["ALL", "BD", "IN"] },
+        "maxUses": { "type": "integer" },
+        "usedCount": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "amountBD", "amountIN", "country", "maxUses", "usedCount", "active", "createdAt"]
+    },
+    "PromoRedemption": {
+      "title": "PromoRedemption",
+      "description": "Per-user redemption lock preventing duplicate gift code claims.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "maxLength": 20 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["BDT", "INR"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "uid", "amount", "currency", "createdAt"]
+    },
+    "PromotionItem": {
+      "title": "PromotionItem",
+      "description": "Owner-configured promotional campaign visible to users.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "subtitle": { "type": "string", "maxLength": 240 },
+        "country": { "type": "string", "enum": ["ALL", "BD", "IN"] },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "subtitle", "country", "active", "createdAt"]
+    },
+    "WinningShowcaseItem": {
+      "title": "WinningShowcaseItem",
+      "description": "Owner-curated Winning Information & Today's Earnings Chart entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["winning_info", "earnings_rank"] },
+        "displayName": { "type": "string", "maxLength": 60 },
+        "market": { "type": "string", "maxLength": 40 },
+        "amount": { "type": "number" },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "rank": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "category", "displayName", "market", "amount", "country", "rank", "active", "createdAt"]
+    },
+    "SupportRequest": {
+      "title": "SupportRequest",
+      "description": "Customer service ticket submitted by user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericUid": { "type": "string", "maxLength": 12 },
+        "nickname": { "type": "string", "maxLength": 40 },
+        "country": { "type": "string", "enum": ["BD", "IN"] },
+        "category": { "type": "string", "enum": ["deposit_issue", "withdraw_issue", "wallet_modify", "general"] },
+        "subject": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "orderNo": { "type": "string", "maxLength": 32 },
+        "screenshotDataUrl": { "type": "string", "maxLength": 350000 },
+        "status": { "type": "string", "enum": ["pending", "resolved", "rejected"] },
+        "adminReply": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "numericUid", "nickname", "country", "category", "subject", "message", "status", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable audit log of Owner actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "country": { "type": "string", "enum": ["ALL", "BD", "IN"] },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "adminUid", "adminEmail", "action", "targetId", "country", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and wallet state."
+    },
+    "/inviteCodes/{code}": {
+      "schema": { "$ref": "#/entities/InviteCode" },
+      "description": "Invite code index for registration validation."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/ReferralRecord" },
+      "description": "Direct referral relationships scoped to referrer and referred user."
+    },
+    "/platformConfig/{configId}": {
+      "schema": { "$ref": "#/entities/PlatformConfig" },
+      "description": "Global and country-specific platform configuration."
+    },
+    "/wingoRounds/{roundId}": {
+      "schema": { "$ref": "#/entities/WingoRound" },
+      "description": "WinGo period outcomes and owner round locks."
+    },
+    "/bets/{betId}": {
+      "schema": { "$ref": "#/entities/BetOrder" },
+      "description": "WinGo bets placed by users."
+    },
+    "/deposits/{depositId}": {
+      "schema": { "$ref": "#/entities/DepositOrder" },
+      "description": "Deposit orders submitted by users."
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/WithdrawalOrder" },
+      "description": "Withdrawal requests submitted by users."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Wallet ledger entries."
+    },
+    "/promoCodes/{code}": {
+      "schema": { "$ref": "#/entities/PromoCode" },
+      "description": "Gift codes managed by Owner."
+    },
+    "/promoRedemptions/{redemptionId}": {
+      "schema": { "$ref": "#/entities/PromoRedemption" },
+      "description": "Unique redemption records per user and code."
+    },
+    "/promotions/{promoId}": {
+      "schema": { "$ref": "#/entities/PromotionItem" },
+      "description": "Promotions managed by Owner."
+    },
+    "/winningShowcase/{itemId}": {
+      "schema": { "$ref": "#/entities/WinningShowcaseItem" },
+      "description": "Winning showcase and earnings rank entries."
+    },
+    "/supportRequests/{reqId}": {
+      "schema": { "$ref": "#/entities/SupportRequest" },
+      "description": "Customer service tickets."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin audit trail."
+    }
+  }
+}

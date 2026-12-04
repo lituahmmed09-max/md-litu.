@@ -1,0 +1,6 @@
+{
+  "name": "RWIN",
+  "description": "RWIN — Live WinGo color and number trading, multi-country wallet, rewards, and referral platform for Bangladesh and India.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
