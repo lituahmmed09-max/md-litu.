@@ -38,7 +38,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
 
   const claimingRef = useRef<Set<string>>(new Set());
 
-  const inviteUrl = `${window.location.origin}/?ref=${user.inviteCode}`;
+  const inviteUrl = `${window.location.origin}${window.location.pathname}?ref=${user.inviteCode}`;
 
   useEffect(() => {
     if (!auth.currentUser) return;

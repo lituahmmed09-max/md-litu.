@@ -10,29 +10,29 @@ import type {
 
 export const OWNER_EMAIL = 'lituahmmed85@gmail.com';
 
-export const BRAND_LOGO_URL = '/src/assets/images/rwin_brand_emblem_1796407650507.jpg';
-export const PROMO_BANNER_URL = '/src/assets/images/promo_wingo_banner_1796407650719.jpg';
+export const BRAND_LOGO_URL = './src/assets/images/rwin_brand_emblem_1796407650507.jpg';
+export const PROMO_BANNER_URL = './src/assets/images/promo_wingo_banner_1796407650719.jpg';
 
 export const AVATAR_PRESETS = [
   {
     id: 'emblem',
     label: 'RWIN Crest',
-    url: '/src/assets/images/rwin_brand_emblem_1796407650507.jpg',
+    url: './src/assets/images/rwin_brand_emblem_1796407650507.jpg',
   },
   {
     id: 'tiger',
     label: 'Royal Tiger',
-    url: '/src/assets/images/avatar_bengal_tiger_1796407650693.jpg',
+    url: './src/assets/images/avatar_bengal_tiger_1796407650693.jpg',
   },
   {
     id: 'crown',
     label: 'Emerald Crown',
-    url: '/src/assets/images/avatar_emerald_crown_1796407651807.jpg',
+    url: './src/assets/images/avatar_emerald_crown_1796407651807.jpg',
   },
   {
     id: 'lotus',
     label: 'Golden Lotus',
-    url: '/src/assets/images/avatar_lotus_crest_1796407651579.jpg',
+    url: './src/assets/images/avatar_lotus_crest_1796407651579.jpg',
   },
 ];
 
