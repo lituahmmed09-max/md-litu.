@@ -877,11 +877,11 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
           </div>
 
           {/* Quick Random & Multiplier Bar */}
-          <div className="mt-4 flex items-center gap-1.5 overflow-x-auto pb-1">
+          <div className="mt-4 grid grid-cols-[1.4fr_repeat(6,1fr)] gap-1 sm:flex sm:items-center sm:gap-1.5">
             <button
               type="button"
               onClick={handleRandomBet}
-              className="px-2.5 h-8 rounded-lg border border-red-400 text-red-500 hover:bg-red-50 text-xs font-bold shrink-0 transition-colors"
+              className="px-1.5 sm:px-2.5 h-8 rounded-lg border border-red-400 text-red-500 hover:bg-red-50 text-[11px] sm:text-xs font-bold transition-colors truncate"
             >
               Random
             </button>
@@ -892,7 +892,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                   key={m}
                   type="button"
                   onClick={() => setMultiplierInput(String(m))}
-                  className={`px-2.5 h-8 rounded-lg text-xs font-mono font-bold shrink-0 transition-colors ${
+                  className={`px-1 sm:px-2.5 h-8 rounded-lg text-[11px] sm:text-xs font-mono font-bold transition-colors ${
                     active
                       ? 'bg-[#16A34A] text-white'
                       : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -942,17 +942,17 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             ))}
           </div>
 
-          <div className="p-4 sm:p-5">
+          <div className="p-3 sm:p-5">
             {historyTab === 'game' && (
               <div>
                 <div className="overflow-x-auto rounded-2xl border border-slate-100">
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="bg-[#D99B00] text-white text-xs font-bold">
-                        <th className="py-3 px-3.5">{t.period}</th>
-                        <th className="py-3 px-3 text-center">Number</th>
-                        <th className="py-3 px-3 text-center">Big Small</th>
-                        <th className="py-3 px-3.5 text-right">Color</th>
+                        <th className="py-3 px-3 sm:px-3.5">{t.period}</th>
+                        <th className="py-3 px-2 sm:px-3 text-center">Number</th>
+                        <th className="py-3 px-2 sm:px-3 text-center">Big Small</th>
+                        <th className="py-3 px-3 sm:px-3.5 text-right">Color</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-sm">
@@ -960,10 +960,10 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                         .slice((gameHistoryPage - 1) * 10, gameHistoryPage * 10)
                         .map((row) => (
                           <tr key={row.id} className="hover:bg-slate-50/70">
-                            <td className="py-3 pr-3 font-mono tabular-nums text-xs font-semibold text-slate-700">
+                            <td className="py-3 px-3 sm:px-3.5 font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-slate-700">
                               {row.periodId}
                             </td>
-                            <td className="py-3 px-3 text-center">
+                            <td className="py-3 px-2 sm:px-3 text-center">
                               <span
                                 className={`inline-flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold font-mono ${numberBallClass(
                                   row.number
@@ -972,10 +972,10 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                                 {row.number}
                               </span>
                             </td>
-                            <td className="py-3 px-3 text-center text-xs font-bold text-slate-800">
+                            <td className="py-3 px-2 sm:px-3 text-center text-xs font-bold text-slate-800">
                               {row.size === 'BIG' ? t.big : t.small}
                             </td>
-                            <td className="py-3 pl-3 text-right">
+                            <td className="py-3 px-3 sm:px-3.5 text-right">
                               <div className="inline-flex items-center justify-end gap-1.5">
                                 {row.colors.map((c) => (
                                   <span
@@ -1023,29 +1023,40 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             )}
 
             {historyTab === 'chart' && (
-              <div className="space-y-2.5">
+              <div className="space-y-2">
                 {chartRows.map((row) => {
                   const isPreview = row.periodId === periodInfo.periodId && isRevealWindow;
                   return (
                     <div
                       key={row.id}
-                      className="flex items-center justify-between py-2 px-3 rounded-xl bg-slate-50/70 border border-slate-100"
+                      className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2 py-2 px-2.5 sm:px-3 rounded-xl bg-slate-50/70 border border-slate-100"
                     >
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono tabular-nums text-xs font-semibold text-slate-700">
-                          {row.periodId}
+                      <div className="flex items-center justify-between sm:justify-start gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-slate-700 truncate">
+                            {row.periodId}
+                          </span>
+                          {isPreview && (
+                            <span className="text-[10px] font-bold text-[#CA8A04] shrink-0">
+                              Closing
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`sm:hidden text-[11px] font-bold shrink-0 ${
+                            row.size === 'BIG' ? 'text-[#FB923C]' : 'text-[#3B82F6]'
+                          }`}
+                        >
+                          {row.size === 'BIG' ? t.big : t.small}
                         </span>
-                        {isPreview && (
-                          <span className="text-[11px] font-bold text-[#CA8A04]">Closing</span>
-                        )}
                       </div>
-                      <div className="flex items-center gap-1">
+                      <div className="grid grid-cols-10 gap-1 sm:flex sm:items-center sm:gap-1">
                         {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => {
                           const hit = row.number === n;
                           return (
                             <span
                               key={n}
-                              className={`w-6 h-6 rounded-full text-[11px] font-mono flex items-center justify-center ${
+                              className={`w-6 h-6 mx-auto rounded-full text-[11px] font-mono flex items-center justify-center ${
                                 hit
                                   ? `${numberBallClass(n)} font-bold shadow-xs`
                                   : 'text-slate-300 bg-white border border-slate-100'
@@ -1056,7 +1067,11 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                           );
                         })}
                       </div>
-                      <span className="text-xs font-bold text-slate-700 w-12 text-right">
+                      <span
+                        className={`hidden sm:inline-block text-xs font-bold w-12 text-right shrink-0 ${
+                          row.size === 'BIG' ? 'text-[#FB923C]' : 'text-[#3B82F6]'
+                        }`}
+                      >
                         {row.size === 'BIG' ? t.big : t.small}
                       </span>
                     </div>
