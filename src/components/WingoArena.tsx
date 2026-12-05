@@ -10,7 +10,7 @@ import {
 } from 'firebase/firestore';
 import { ChevronLeft, ChevronRight, Clock, Lock, Trophy, X } from 'lucide-react';
 import { auth, db } from '../lib/firebase';
-import { formatCurrency, formatLocalTime, normalizeUserProfile, round2, VIP_TIERS } from '../lib/constants';
+import { formatCurrency, formatLocalTime, normalizeUserProfile, round2, VIP_THRESHOLDS } from '../lib/constants';
 import {
   normalizeBet,
   normalizeGameResult,
@@ -62,6 +62,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   const [resultsMap, setResultsMap] = useState<Record<string, GameResultDoc>>({});
   const [myBets, setMyBets] = useState<BetOrder[]>([]);
   const [historyTab, setHistoryTab] = useState<'game' | 'chart' | 'my'>('game');
+  const [gameHistoryPage, setGameHistoryPage] = useState(1);
   const [myHistoryPage, setMyHistoryPage] = useState(1);
 
   // Trade slip state
@@ -149,9 +150,9 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     return () => unsub();
   }, [user?.uid]);
 
-  // Deterministic 60 closed periods merged with real-time gameResults + roundOverrides
+  // Deterministic 80 closed periods generated immediately + overlaid with real-time roundOverrides & gameResults
   const gameHistoryRows: WingoRound[] = useMemo(() => {
-    const closedPeriods = getRecentClosedPeriods(activeInterval, 60, nowMs);
+    const closedPeriods = getRecentClosedPeriods(activeInterval, 80, nowMs);
     return closedPeriods.map((p) => {
       const resolved = resolveWingoOutcome(
         p.gameCode,
@@ -223,61 +224,93 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
       void (async () => {
         try {
-          const outcome = resolveWingoOutcome(
-            bet.gameCode,
-            bet.periodId,
-            overridesMap[bet.roundId],
-            resultsMap[bet.roundId]
-          );
-
-          const m = globalConfig.multipliers;
-          let winMultiplier = 0;
-          const bType = bet.betType.toUpperCase();
-          if (bType === 'NUMBER') {
-            if (Number(bet.selection) === outcome.winningNumber) {
-              winMultiplier = m.number;
-            }
-          } else if (bType === 'SIZE' || bType === 'BIG_SMALL') {
-            if (bet.selection === outcome.sizeResult) {
-              winMultiplier = bet.selection === 'BIG' ? m.big : m.small;
-            }
-          } else if (bType === 'COLOR') {
-            if (bet.selection === 'VIOLET' && outcome.colors.includes('VIOLET')) {
-              winMultiplier = m.violet;
-            } else if (bet.selection === 'GREEN' && outcome.colors.includes('GREEN')) {
-              winMultiplier = outcome.colors.includes('VIOLET') ? m.greenViolet : m.green;
-            } else if (bet.selection === 'RED' && outcome.colors.includes('RED')) {
-              winMultiplier = outcome.colors.includes('VIOLET') ? m.redViolet : m.red;
-            }
-          }
-
-          const contractAmt = round2(bet.contractAmount || bet.stakeAmount * 0.98);
-          const grossPayout = round2(contractAmt * winMultiplier);
-          const netProfit = round2(grossPayout - bet.stakeAmount);
-          const status = grossPayout > 0 ? 'WON' : 'LOST';
-
           const settledOutcome = await runTransaction(db, async (tx) => {
             const betRef = doc(db, 'bets', bet.id);
             const walletRef = doc(db, 'wallets', user.uid);
-            const [bSnap, wSnap] = await Promise.all([tx.get(betRef), tx.get(walletRef)]);
+            const resultRef = doc(db, 'gameResults', bet.roundId);
+            const overrideRef = doc(db, 'roundOverrides', bet.roundId);
+
+            const [bSnap, wSnap, resSnap, ovSnap] = await Promise.all([
+              tx.get(betRef),
+              tx.get(walletRef),
+              tx.get(resultRef),
+              tx.get(overrideRef),
+            ]);
+
             if (!bSnap.exists()) return null;
             const currentBet = bSnap.data() as Record<string, unknown>;
-            if (String(currentBet.status || 'PENDING').toUpperCase() !== 'PENDING') return null;
+            if (
+              String(currentBet.status || 'PENDING').toUpperCase() !== 'PENDING' ||
+              currentBet.settled === true
+            ) {
+              return null;
+            }
 
-            const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
+            const ovData = ovSnap.exists()
+              ? normalizeRoundOverride(ovSnap.id, ovSnap.data() as Record<string, unknown>)
+              : overridesMap[bet.roundId] || null;
+            const resData = resSnap.exists()
+              ? normalizeGameResult(resSnap.id, resSnap.data() as Record<string, unknown>)
+              : resultsMap[bet.roundId] || null;
+
+            const outcome = resolveWingoOutcome(bet.gameCode, bet.periodId, ovData, resData);
+
+            const m = globalConfig.multipliers;
+            let winMultiplier = 0;
+            const bType = bet.betType.toUpperCase();
+            if (bType === 'NUMBER') {
+              if (Number(bet.selection) === outcome.winningNumber) {
+                winMultiplier = m.number;
+              }
+            } else if (bType === 'SIZE' || bType === 'BIG_SMALL') {
+              if (bet.selection === outcome.sizeResult) {
+                winMultiplier = bet.selection === 'BIG' ? m.big : m.small;
+              }
+            } else if (bType === 'COLOR') {
+              if (bet.selection === 'VIOLET' && outcome.colors.includes('VIOLET')) {
+                winMultiplier = m.violet;
+              } else if (bet.selection === 'GREEN' && outcome.colors.includes('GREEN')) {
+                winMultiplier = outcome.colors.includes('VIOLET') ? m.greenViolet : m.green;
+              } else if (bet.selection === 'RED' && outcome.colors.includes('RED')) {
+                winMultiplier = outcome.colors.includes('VIOLET') ? m.redViolet : m.red;
+              }
+            }
+
+            const won = winMultiplier > 0;
+            const grossPayout = won ? round2(bet.stakeAmount * winMultiplier) : 0;
+            const netProfit = won ? round2(grossPayout - bet.stakeAmount) : round2(-bet.stakeAmount);
+
+            const wData = normalizeWalletDoc(
+              user.uid,
+              wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {}
+            );
+
+            // gameResults/{roundId} only allows create, NEVER update
+            if (!resSnap.exists()) {
+              tx.set(resultRef, {
+                gameCode: outcome.gameCode,
+                periodId: outcome.periodId,
+                winningNumber: Math.trunc(outcome.winningNumber),
+                sizeResult: outcome.sizeResult,
+                colorResult: outcome.colorResult,
+                verificationHash: outcome.proofHash,
+                status: 'SETTLED',
+                createdAt: serverTimestamp(),
+              });
+            }
 
             tx.update(betRef, {
-              status,
-              settled: true,
               grossPayout,
               netProfit,
-              winningNumber: outcome.winningNumber,
+              winningNumber: Math.trunc(outcome.winningNumber),
               winningSize: outcome.sizeResult,
               winningColor: outcome.colorResult,
+              status: won ? 'WON' : 'LOST',
+              settled: true,
               updatedAt: serverTimestamp(),
             });
 
-            if (grossPayout > 0) {
+            if (won && grossPayout > 0) {
               const availAfter = round2(wData.availableBalance + grossPayout);
               const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
               const totalProfitAfter = round2(wData.totalProfit + grossPayout);
@@ -299,13 +332,15 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                   totalDeposit: 0,
                   totalWithdrawal: 0,
                   totalProfit: totalProfitAfter,
+                  totalLoss: 0,
+                  totalBetVolume: 0,
                   withdrawTurnoverRequired: 0,
                   createdAt: serverTimestamp(),
                   updatedAt: serverTimestamp(),
                 });
               }
 
-              const winTxRef = doc(db, 'transactions', `tx_win_${bet.id}`);
+              const winTxRef = doc(collection(db, 'transactions'));
               tx.set(winTxRef, {
                 userId: user.uid,
                 type: 'BET_WIN',
@@ -316,6 +351,11 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 referenceId: bet.id,
                 note: `WinGo ${bet.interval.toUpperCase()} Win (${bet.periodId})`,
                 createdAt: serverTimestamp(),
+              });
+            } else if (wSnap.exists()) {
+              tx.update(walletRef, {
+                totalLoss: round2(wData.totalLoss + bet.stakeAmount),
+                updatedAt: serverTimestamp(),
               });
             }
 
@@ -358,10 +398,19 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     setSlipOpen(true);
   };
 
-  const parsedStake = Math.max(0, Number(stakeAmount) || 0);
-  const totalBetCost = round2(parsedStake * multiplier);
-  const serviceFee = round2(totalBetCost * 0.02);
-  const contractAmount = round2(totalBetCost - serviceFee);
+  const parsedStake = round2(Math.max(0, Number(stakeAmount) || 0));
+  const multInt = Math.max(1, Math.trunc(multiplier));
+  const totalBetCost = round2(parsedStake * multInt);
+
+  const activeSlipPayoutRate = useMemo(() => {
+    const m = globalConfig.multipliers;
+    if (slipBetType === 'NUMBER') return m.number;
+    if (slipBetType === 'SIZE') return slipSelection === 'BIG' ? m.big : m.small;
+    if (slipSelection === 'VIOLET') return m.violet;
+    return slipSelection === 'GREEN' ? m.green : m.red;
+  }, [globalConfig.multipliers, slipBetType, slipSelection]);
+
+  const previewPotentialGrossPayout = round2(totalBetCost * activeSlipPayoutRate);
 
   const handlePlaceTrade = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -369,7 +418,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
       setTradeFeedback({ type: 'error', text: t.betLocked });
       return;
     }
-    if (parsedStake <= 0 || totalBetCost <= 0) {
+    if (parsedStake <= 0 || totalBetCost <= 0 || multInt < 1) {
       setTradeFeedback({ type: 'error', text: 'Enter a valid stake amount.' });
       return;
     }
@@ -386,38 +435,32 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     setTradeFeedback(null);
 
     try {
-      const betId = `bet_${user.uid.slice(0, 8)}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-      const txId = `tx_${betId}`;
       const targetPeriodId = periodInfo.periodId;
-      const targetRoundId = periodInfo.roundId;
       const targetGameCode = periodInfo.gameCode;
-
-      const m = globalConfig.multipliers;
-      const payoutRate =
-        slipBetType === 'NUMBER'
-          ? m.number
-          : slipBetType === 'SIZE'
-            ? slipSelection === 'BIG'
-              ? m.big
-              : m.small
-            : slipSelection === 'VIOLET'
-              ? m.violet
-              : slipSelection === 'GREEN'
-                ? m.green
-                : m.red;
-      const potentialGrossPayout = round2(contractAmount * payoutRate);
+      const targetRoundId = `${targetGameCode}_${targetPeriodId.replace(/-/g, '_')}`;
+      const mappedBetType = slipBetType === 'SIZE' ? 'BIG_SMALL' : slipBetType;
+      const payoutRate = activeSlipPayoutRate;
+      if (payoutRate <= 1.0) {
+        throw new Error('Invalid payout multiplier.');
+      }
+      const potentialGrossPayout = round2(totalBetCost * payoutRate);
+      const spec = getGameSpecByInterval(activeInterval);
 
       await runTransaction(db, async (tx) => {
         const walletRef = doc(db, 'wallets', user.uid);
         const userRef = doc(db, 'users', user.uid);
         const [wSnap, uSnap] = await Promise.all([tx.get(walletRef), tx.get(userRef)]);
 
-        const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
-        const uData = normalizeUserProfile(
+        const rawUserData = uSnap.exists() ? (uSnap.data() as Record<string, unknown>) : {};
+        if (String(rawUserData.status || '').toUpperCase() === 'SUSPENDED') {
+          throw new Error('Account is suspended.');
+        }
+
+        const wData = normalizeWalletDoc(
           user.uid,
-          uSnap.exists() ? (uSnap.data() as Record<string, unknown>) : {},
-          user.email
+          wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {}
         );
+        const uData = normalizeUserProfile(user.uid, rawUserData, user.email);
 
         const availBefore = wSnap.exists() ? wData.availableBalance : uData.balance;
         if (availBefore < totalBetCost) {
@@ -427,13 +470,14 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         const availAfter = round2(availBefore - totalBetCost);
         const totalBefore = wSnap.exists() ? wData.totalBalance : availBefore;
         const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
-        const nextTurnover = Math.max(0, round2(wData.withdrawTurnoverRequired - totalBetCost));
-        const nextTotalBet = round2((uData.totalBet || 0) + totalBetCost);
+        const volumeAfter = round2((wData.totalBetVolume || 0) + totalBetCost);
+        const turnoverAfter = Math.max(0, round2((wData.withdrawTurnoverRequired || 0) - totalBetCost));
 
-        let nextVip = uData.vipLevel || 0;
-        for (const tier of VIP_TIERS) {
-          if (nextTotalBet >= tier.requiredTurnover) {
-            nextVip = Math.max(nextVip, tier.level);
+        const currentVip = Math.max(0, Math.trunc(Number(rawUserData.vipLevel ?? uData.vipLevel ?? 0)));
+        let nextVip = currentVip;
+        for (let lvl = 0; lvl < VIP_THRESHOLDS.length; lvl++) {
+          if (volumeAfter >= VIP_THRESHOLDS[lvl]) {
+            nextVip = Math.max(nextVip, lvl);
           }
         }
 
@@ -441,7 +485,8 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
           tx.update(walletRef, {
             availableBalance: availAfter,
             totalBalance: totalAfter,
-            withdrawTurnoverRequired: nextTurnover,
+            totalBetVolume: volumeAfter,
+            withdrawTurnoverRequired: turnoverAfter,
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -454,30 +499,32 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             totalDeposit: 0,
             totalWithdrawal: 0,
             totalProfit: 0,
-            withdrawTurnoverRequired: 0,
+            totalLoss: 0,
+            totalBetVolume: volumeAfter,
+            withdrawTurnoverRequired: turnoverAfter,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         }
 
-        if (uSnap.exists()) {
+        if (uSnap.exists() && nextVip > currentVip) {
           tx.update(userRef, {
-            totalBet: nextTotalBet,
             vipLevel: nextVip,
             updatedAt: serverTimestamp(),
           });
         }
 
-        tx.set(doc(db, 'bets', betId), {
+        const betRef = doc(collection(db, 'bets'));
+        tx.set(betRef, {
           userId: user.uid,
           country: uData.country,
           gameCode: targetGameCode,
           roundId: targetRoundId,
           periodId: targetPeriodId,
-          betType: slipBetType === 'SIZE' ? 'BIG_SMALL' : slipBetType,
-          selection: slipSelection,
+          betType: mappedBetType,
+          selection: String(slipSelection),
           baseAmount: parsedStake,
-          multiplier,
+          multiplier: multInt,
           stakeAmount: totalBetCost,
           payoutRate,
           potentialGrossPayout,
@@ -489,25 +536,26 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
           updatedAt: serverTimestamp(),
         });
 
-        tx.set(doc(db, 'transactions', txId), {
+        const txRef = doc(collection(db, 'transactions'));
+        tx.set(txRef, {
           userId: user.uid,
           type: 'BET_STAKE',
           direction: 'DEBIT',
           amount: totalBetCost,
           balanceBefore: totalBefore,
           balanceAfter: totalAfter,
-          referenceId: betId,
-          note: `WinGo ${activeInterval.toUpperCase()} · ${slipSelection} (${targetPeriodId})`,
+          referenceId: betRef.id,
+          note: `${spec.label} • ${targetPeriodId} (${slipSelection})`,
           createdAt: serverTimestamp(),
         });
       });
 
-      // Automatically reset multiplier back to x1 after placing a trade
       setMultiplier(1);
       setSlipOpen(false);
       setTradeFeedback({ type: 'success', text: `Trade placed on ${slipSelection} for ${targetPeriodId}` });
     } catch (err) {
-      setTradeFeedback({ type: 'error', text: err instanceof Error ? err.message : 'Trade failed.' });
+      const msg = err instanceof Error ? err.message : 'Trade failed.';
+      setTradeFeedback({ type: 'error', text: msg });
     } finally {
       setPlacingBet(false);
     }
@@ -516,9 +564,9 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   // Chart rows: include closing round preview when <= 3 seconds remaining
   const chartRows = useMemo(() => {
     if (isRevealWindow) {
-      return [activePreviewRound, ...gameHistoryRows.filter((r) => r.id !== activePreviewRound.id)].slice(0, 15);
+      return [activePreviewRound, ...gameHistoryRows.filter((r) => r.id !== activePreviewRound.id)].slice(0, 20);
     }
-    return gameHistoryRows.slice(0, 15);
+    return gameHistoryRows.slice(0, 20);
   }, [activePreviewRound, gameHistoryRows, isRevealWindow]);
 
   // My History: preview closing round result at <= 3s
@@ -571,6 +619,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
               type="button"
               onClick={() => {
                 onChangeInterval(m.interval);
+                setGameHistoryPage(1);
                 setMyHistoryPage(1);
               }}
               className={`py-2.5 px-2 rounded-xl text-center transition-all ${
@@ -746,49 +795,81 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
           <div className="p-4 sm:p-5">
             {historyTab === 'game' && (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-100 text-xs font-semibold text-slate-500">
-                      <th className="py-2.5 pr-3">{t.period}</th>
-                      <th className="py-2.5 px-3 text-center">Number</th>
-                      <th className="py-2.5 px-3 text-center">Big / Small</th>
-                      <th className="py-2.5 pl-3 text-right">Color</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-sm">
-                    {gameHistoryRows.slice(0, 12).map((row) => (
-                      <tr key={row.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 pr-3 font-mono tabular-nums text-xs font-semibold text-slate-700">
-                          {row.periodId}
-                        </td>
-                        <td className="py-3 px-3 text-center">
-                          <span
-                            className={`inline-flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold font-mono ${numberBallClass(
-                              row.number
-                            )}`}
-                          >
-                            {row.number}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-center text-xs font-bold text-slate-800">
-                          {row.size === 'BIG' ? t.big : t.small}
-                        </td>
-                        <td className="py-3 pl-3 text-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            {row.colors.map((c) => (
-                              <span
-                                key={c}
-                                className={`w-3 h-3 rounded-full inline-block ${renderColorDot(c)}`}
-                                title={c}
-                              />
-                            ))}
-                          </div>
-                        </td>
+              <div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-100 text-xs font-semibold text-slate-500">
+                        <th className="py-2.5 pr-3">{t.period}</th>
+                        <th className="py-2.5 px-3 text-center">Number</th>
+                        <th className="py-2.5 px-3 text-center">Big / Small</th>
+                        <th className="py-2.5 pl-3 text-right">Color</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-sm">
+                      {gameHistoryRows
+                        .slice((gameHistoryPage - 1) * 10, gameHistoryPage * 10)
+                        .map((row) => (
+                          <tr key={row.id} className="hover:bg-slate-50/70">
+                            <td className="py-3 pr-3 font-mono tabular-nums text-xs font-semibold text-slate-700">
+                              {row.periodId}
+                            </td>
+                            <td className="py-3 px-3 text-center">
+                              <span
+                                className={`inline-flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold font-mono ${numberBallClass(
+                                  row.number
+                                )}`}
+                              >
+                                {row.number}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3 text-center text-xs font-bold text-slate-800">
+                              {row.size === 'BIG' ? t.big : t.small}
+                            </td>
+                            <td className="py-3 pl-3 text-right">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {row.colors.map((c) => (
+                                  <span
+                                    key={c}
+                                    className={`w-3 h-3 rounded-full inline-block ${renderColorDot(c)}`}
+                                    title={c}
+                                  />
+                                ))}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
+                  <button
+                    type="button"
+                    disabled={gameHistoryPage <= 1}
+                    onClick={() => setGameHistoryPage((p) => Math.max(1, p - 1))}
+                    className="h-9 w-9 rounded-xl border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                    aria-label="Previous page"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="text-xs font-mono tabular-nums text-slate-600">
+                    Page {gameHistoryPage} / {Math.max(1, Math.ceil(gameHistoryRows.length / 10))}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={gameHistoryPage >= Math.max(1, Math.ceil(gameHistoryRows.length / 10))}
+                    onClick={() =>
+                      setGameHistoryPage((p) =>
+                        Math.min(Math.max(1, Math.ceil(gameHistoryRows.length / 10)), p + 1)
+                      )
+                    }
+                    className="h-9 w-9 rounded-xl border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                    aria-label="Next page"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1001,12 +1082,14 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 </span>
               </div>
               <div className="flex justify-between text-slate-500">
-                <span>Service Fee (2%)</span>
-                <span className="font-mono">{formatCurrency(serviceFee, user.country)}</span>
+                <span>Payout Multiplier</span>
+                <span className="font-mono font-semibold">{activeSlipPayoutRate}x</span>
               </div>
               <div className="flex justify-between text-slate-700 font-semibold">
-                <span>Contract Amount</span>
-                <span className="font-mono">{formatCurrency(contractAmount, user.country)}</span>
+                <span>Potential Gross Payout</span>
+                <span className="font-mono text-[#16A34A]">
+                  {formatCurrency(previewPotentialGrossPayout, user.country)}
+                </span>
               </div>
             </div>
 

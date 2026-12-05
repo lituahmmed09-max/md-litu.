@@ -291,14 +291,29 @@ export const DEFAULT_SHOWCASE_ITEMS: WinningShowcaseItem[] = [
   },
 ];
 
-export const VIP_TIERS = Array.from({ length: 11 }, (_, level) => ({
+export const VIP_THRESHOLDS = [
+  0, 1000, 5000, 15000, 35000, 75000, 150000, 300000, 600000, 1200000, 2500000,
+] as const;
+
+export const VIP_TIERS = VIP_THRESHOLDS.map((requiredTurnover, level) => ({
   level,
   name: `VIP ${level}`,
-  requiredTurnover: level === 0 ? 0 : level * level * 2500,
+  requiredTurnover,
   dailyBonusBoost: level * 5,
   rebateRate: Number((0.05 + level * 0.04).toFixed(2)),
   levelUpBonus: level === 0 ? 0 : level * 150,
 }));
+
+export function resolveAvatarUrl(avatarIdOrUrl?: string): string {
+  const val = String(avatarIdOrUrl || '').trim();
+  if (!val) return AVATAR_PRESETS[0].url;
+  const presetMatch = /^avatar:\/\/preset_(\d+)$/i.exec(val);
+  if (presetMatch) {
+    const idx = Math.max(0, Math.min(AVATAR_PRESETS.length - 1, Number(presetMatch[1]) - 1));
+    return AVATAR_PRESETS[idx].url;
+  }
+  return val;
+}
 
 export function round2(val: number): number {
   const n = Number(val);
@@ -384,11 +399,18 @@ export function formatUsd(amount: number | undefined | null): string {
 }
 
 export function maskDisplayName(name: string): string {
-  const clean = (name || 'Player').trim();
-  if (clean.length <= 6) {
-    return `${clean.slice(0, 3)}***${clean.slice(-1)}`;
+  const clean = (name || 'Player').trim() || 'Player';
+  const len = clean.length;
+  if (len > 6) {
+    return `${clean.slice(0, 3)}${'*'.repeat(len - 6)}${clean.slice(-3)}`;
   }
-  return `${clean.slice(0, 3)}***${clean.slice(-3)}`;
+  if (len >= 5) {
+    return `${clean.slice(0, 2)}${'*'.repeat(len - 4)}${clean.slice(-2)}`;
+  }
+  if (len === 4) {
+    return `${clean.slice(0, 1)}**${clean.slice(-1)}`;
+  }
+  return `${clean.slice(0, 1)}**`;
 }
 
 export function getColorsForNumber(num: number): WingoColor[] {

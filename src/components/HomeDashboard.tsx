@@ -1,25 +1,29 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowDownLeft, ArrowUpRight, Gift, Headphones, Megaphone, ShieldCheck, Ticket, TrendingUp } from 'lucide-react';
 import {
   formatCurrency,
   maskDisplayName,
   PROMO_BANNER_URL,
+  resolveAvatarUrl,
   WINGO_MARKETS,
 } from '../lib/constants';
+import { getGameSpecByCode } from '../lib/wingoEngine';
 import { getTranslations } from '../lib/i18n';
 import type {
   LanguageCode,
+  LeaderboardDoc,
   PlatformGlobalConfig,
   UserProfile,
   WingoInterval,
-  WinningShowcaseItem,
+  WinningFeedDoc,
 } from '../types/rwin';
 
 interface HomeDashboardProps {
   user: UserProfile;
   globalConfig: PlatformGlobalConfig;
   language: LanguageCode;
-  showcaseItems: WinningShowcaseItem[];
+  winningFeedItems: WinningFeedDoc[];
+  leaderboardItems: LeaderboardDoc[];
   onNavigateTab: (tab: 'home' | 'wingo' | 'wallet' | 'promo' | 'account') => void;
   onOpenWingoMarket: (interval: WingoInterval) => void;
   onOpenWalletMode: (mode: 'deposit' | 'withdraw') => void;
@@ -31,13 +35,15 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   user,
   globalConfig,
   language,
-  showcaseItems,
+  winningFeedItems,
+  leaderboardItems,
   onOpenWingoMarket,
   onOpenWalletMode,
   onOpenRewardsPanel,
   onOpenSupport,
 }) => {
   const t = getTranslations(language);
+  const [tickerOffset, setTickerOffset] = useState(0);
 
   const announcementText =
     language === 'BN'
@@ -46,13 +52,38 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         ? globalConfig.announcementHi || globalConfig.announcement
         : globalConfig.announcement;
 
-  const winningCards = showcaseItems
-    .filter((i) => i.active && i.category === 'winning_info' && i.country === user.country)
-    .sort((a, b) => a.rank - b.rank);
+  const activeWinningFeed = useMemo(() => {
+    return winningFeedItems
+      .filter((i) => i.enabled)
+      .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt.localeCompare(a.updatedAt));
+  }, [winningFeedItems]);
 
-  const earningsChart = showcaseItems
-    .filter((i) => i.active && i.category === 'earnings_rank' && i.country === user.country)
-    .sort((a, b) => a.rank - b.rank);
+  // Roll upward 5 cards at a time when there are more than 5 active winning feed items
+  useEffect(() => {
+    if (activeWinningFeed.length <= 5) {
+      setTickerOffset(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setTickerOffset((prev) => (prev + 1) % activeWinningFeed.length);
+    }, 3200);
+    return () => window.clearInterval(id);
+  }, [activeWinningFeed.length]);
+
+  const visibleWinningCards = useMemo(() => {
+    if (activeWinningFeed.length <= 5) return activeWinningFeed;
+    const out: WinningFeedDoc[] = [];
+    for (let i = 0; i < 5; i++) {
+      out.push(activeWinningFeed[(tickerOffset + i) % activeWinningFeed.length]);
+    }
+    return out;
+  }, [activeWinningFeed, tickerOffset]);
+
+  const earningsChart = useMemo(() => {
+    return leaderboardItems
+      .filter((entry) => entry.todayTradeVolume > 0)
+      .sort((a, b) => b.todayTradeVolume - a.todayTradeVolume || b.fullBalance - a.fullBalance);
+  }, [leaderboardItems]);
 
   return (
     <div className="space-y-6">
@@ -223,64 +254,109 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </button>
       </div>
 
-      {/* Winning Information + Today's Earnings Chart */}
+      {/* Winning Information + Today's Earnings Chart (1:1 Android Sync) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* Admin-curated Winning Information */}
+        {/* Winning Information (`winningFeed`) */}
         <div className="bg-white rounded-3xl border border-slate-200/80 p-5">
-          <h3 className="text-base font-extrabold text-slate-900 mb-4">{t.winningInfo}</h3>
-          <div className="space-y-3">
-            {winningCards.length === 0 ? (
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-base font-extrabold text-slate-900">{t.winningInfo}</h3>
+            {activeWinningFeed.length > 5 && (
+              <span className="text-[11px] font-mono font-semibold text-slate-400">
+                Live ({activeWinningFeed.length})
+              </span>
+            )}
+          </div>
+          <div className="space-y-2.5">
+            {visibleWinningCards.length === 0 ? (
               <p className="text-xs text-slate-400 py-6 text-center">No winning entries available.</p>
             ) : (
-              winningCards.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between py-2.5 px-3.5 rounded-2xl bg-slate-50/70 border border-slate-100"
-                >
-                  <div>
-                    <div className="text-sm font-bold text-slate-900">{maskDisplayName(item.displayName)}</div>
-                    <div className="text-xs text-slate-500 mt-0.5">{item.market}</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-sm font-extrabold font-mono tabular-nums text-[#16A34A]">
-                      +{formatCurrency(item.amount, item.country)}
+              visibleWinningCards.map((item, idx) => {
+                const spec = getGameSpecByCode(item.gameCode);
+                return (
+                  <div
+                    key={`${item.id}_${idx}`}
+                    className="flex items-center justify-between py-2.5 px-3.5 rounded-2xl bg-slate-50/70 border border-slate-100 transition-all"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={resolveAvatarUrl(item.avatarId)}
+                        alt={item.accountName}
+                        referrerPolicy="no-referrer"
+                        className="w-9 h-9 rounded-xl object-cover border border-slate-200 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-sm font-bold text-slate-900 truncate">
+                            {item.accountName}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-mono font-bold shrink-0">
+                            VIP {item.vipLevel}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700 text-[10px] font-mono font-bold">
+                            {spec.shortLabel}
+                          </span>
+                          <span className="text-xs text-slate-500">{spec.label}</span>
+                        </div>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-400">Winning payout</div>
+                    <div className="text-right shrink-0 ml-2">
+                      <div className="text-sm font-extrabold font-mono tabular-nums text-[#16A34A]">
+                        +{formatCurrency(item.winningAmount, user.country)}
+                      </div>
+                      <div className="text-[11px] text-slate-400">Winning amount</div>
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
 
-        {/* Today's Earnings Chart (masked names: first 3 + *** + last 3, hide trade volume) */}
+        {/* Today's Earnings Chart (`leaderboard`) */}
         <div className="bg-white rounded-3xl border border-slate-200/80 p-5">
           <h3 className="text-base font-extrabold text-slate-900 mb-4">{t.todaysEarnings}</h3>
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             {earningsChart.length === 0 ? (
               <p className="text-xs text-slate-400 py-6 text-center">No leaderboard entries available.</p>
             ) : (
-              earningsChart.map((item, idx) => (
+              earningsChart.map((entry, idx) => (
                 <div
-                  key={item.id}
+                  key={entry.id}
                   className="flex items-center justify-between py-2.5 px-3.5 rounded-2xl bg-slate-50/70 border border-slate-100"
                 >
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
                     <span
-                      className={`w-7 h-7 rounded-lg font-mono text-xs font-extrabold flex items-center justify-center ${
+                      className={`px-2 h-7 rounded-lg font-mono text-[11px] font-extrabold flex items-center justify-center shrink-0 ${
                         idx === 0
                           ? 'bg-[#FACC15] text-slate-950'
                           : idx === 1
                             ? 'bg-slate-200 text-slate-800'
-                            : 'bg-amber-100 text-amber-900'
+                            : idx === 2
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-slate-100 text-slate-600'
                       }`}
                     >
-                      {idx + 1}
+                      NO{idx + 1}
                     </span>
-                    <div className="text-sm font-bold text-slate-900">{maskDisplayName(item.displayName)}</div>
+                    <img
+                      src={resolveAvatarUrl(entry.avatarUrl)}
+                      alt={maskDisplayName(entry.displayName)}
+                      referrerPolicy="no-referrer"
+                      className="w-8 h-8 rounded-xl object-cover border border-slate-200 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-slate-900 truncate">
+                        {maskDisplayName(entry.displayName)}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500">
+                        VIP {entry.vipLevel}
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900">
-                    {formatCurrency(item.amount, item.country)}
+                  <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 shrink-0 ml-2">
+                    {formatCurrency(entry.fullBalance, user.country)}
                   </div>
                 </div>
               ))

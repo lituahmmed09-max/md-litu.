@@ -24,6 +24,7 @@ import type {
   DepositOrder,
   GameResultDoc,
   LanguageCode,
+  LeaderboardDoc,
   PaymentChannelConfig,
   PaymentMethod,
   PaymentMethodDoc,
@@ -34,6 +35,8 @@ import type {
   UserProfile,
   WalletDoc,
   WalletTransaction,
+  WingoGameCode,
+  WinningFeedDoc,
   WinningShowcaseItem,
   WithdrawalOrder,
 } from '../types/rwin';
@@ -437,6 +440,8 @@ export function normalizeWalletDoc(uid: string, raw: Record<string, unknown> | u
     totalDeposit: round2(numOr(r.totalDeposit, 0)),
     totalWithdrawal: round2(numOr(r.totalWithdrawal, 0)),
     totalProfit: round2(numOr(r.totalProfit, 0)),
+    totalLoss: round2(numOr(r.totalLoss, 0)),
+    totalBetVolume: Math.max(0, round2(numOr(r.totalBetVolume, 0))),
     withdrawTurnoverRequired: Math.max(0, round2(numOr(r.withdrawTurnoverRequired, 0))),
     ...(r.createdAt ? { createdAt: safeToDate(r.createdAt).toISOString() } : {}),
     ...(r.updatedAt ? { updatedAt: safeToDate(r.updatedAt).toISOString() } : {}),
@@ -813,12 +818,148 @@ export function normalizeShowcaseEntry(
   return {
     id: String(raw?.id || docId),
     category: cat,
-    displayName: String(raw?.displayName || raw?.nickname || raw?.playerName || 'Player'),
-    market: String(raw?.market || raw?.gameName || 'WinGo 30sec'),
-    amount: round2(numOr(raw?.amount ?? raw?.earning ?? raw?.winAmount, 0)),
+    displayName: String(raw?.accountName || raw?.displayName || raw?.nickname || raw?.playerName || 'Player'),
+    market: String(raw?.market || raw?.gameCode || raw?.gameName || 'WinGo 30sec'),
+    amount: round2(numOr(raw?.winningAmount ?? raw?.fullBalance ?? raw?.amount ?? raw?.earning ?? raw?.winAmount, 0)),
     country: raw?.country === 'IN' ? 'IN' : 'BD',
-    rank: Math.max(1, Math.trunc(numOr(raw?.rank, 1))),
-    active: raw?.active !== false,
-    createdAt: safeToDate(raw?.createdAt).toISOString(),
+    rank: Math.max(1, Math.trunc(numOr(raw?.sortOrder ?? raw?.rank, 1))),
+    active: raw?.enabled !== false && raw?.active !== false,
+    createdAt: safeToDate(raw?.createdAt ?? raw?.updatedAt).toISOString(),
+  };
+}
+
+function normalizeGameCodeValue(raw: unknown): WingoGameCode {
+  const upper = String(raw || '').toUpperCase();
+  if (upper === 'WINGO_1M' || upper.includes('1M')) return 'WINGO_1M';
+  if (upper === 'WINGO_3M' || upper.includes('3M')) return 'WINGO_3M';
+  if (upper === 'WINGO_5M' || upper.includes('5M')) return 'WINGO_5M';
+  return 'WINGO_30S';
+}
+
+export function normalizeWinningFeedItem(docId: string, raw: Record<string, unknown>): WinningFeedDoc {
+  const accountName = String(raw?.accountName || raw?.displayName || raw?.name || 'Mem***WIN').trim() || 'Mem***WIN';
+  const avatarId = String(raw?.avatarId || raw?.avatarUrl || 'avatar://preset_1').trim() || 'avatar://preset_1';
+  const vipLevel = intRange(raw?.vipLevel, 1, 1, 10);
+  const gameCode = normalizeGameCodeValue(raw?.gameCode || raw?.market);
+  const winningAmount = Math.max(0.01, round2(numOr(raw?.winningAmount ?? raw?.amount, 100)));
+  const enabled = typeof raw?.enabled === 'boolean' ? raw.enabled : raw?.active !== false;
+  const sortOrder = intRange(raw?.sortOrder ?? raw?.rank, 0, 0, 10000);
+  const createdAt = safeToDate(raw?.createdAt ?? raw?.updatedAt).toISOString();
+  const updatedAt = safeToDate(raw?.updatedAt ?? raw?.createdAt).toISOString();
+
+  return {
+    id: docId,
+    accountName,
+    avatarId,
+    vipLevel,
+    gameCode,
+    winningAmount,
+    enabled,
+    sortOrder,
+    createdAt,
+    updatedAt,
+  };
+}
+
+export function buildWinningFeedPayload(
+  input: {
+    accountName: string;
+    avatarId: string;
+    vipLevel: number;
+    gameCode: WingoGameCode;
+    winningAmount: number;
+    enabled: boolean;
+    sortOrder: number;
+  },
+  isCreate: boolean
+): Record<string, string | number | boolean | FieldValue> {
+  const accountName = String(input.accountName || '').trim();
+  if (!accountName) {
+    throw new Error('Account name is required.');
+  }
+  const winningAmount = round2(Number(input.winningAmount));
+  if (!Number.isFinite(winningAmount) || winningAmount <= 0) {
+    throw new Error('Winning amount must be greater than 0.');
+  }
+
+  const payload: Record<string, string | number | boolean | FieldValue> = {
+    accountName,
+    avatarId: String(input.avatarId || 'avatar://preset_1').trim() || 'avatar://preset_1',
+    vipLevel: intRange(input.vipLevel, 1, 1, 10),
+    gameCode: normalizeGameCodeValue(input.gameCode),
+    winningAmount,
+    enabled: Boolean(input.enabled),
+    sortOrder: intRange(input.sortOrder, 0, 0, 10000),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (isCreate) {
+    payload.createdAt = serverTimestamp();
+  }
+
+  return payload;
+}
+
+export function normalizeLeaderboardEntry(docId: string, raw: Record<string, unknown>): LeaderboardDoc {
+  const userId = String(raw?.userId || docId).trim() || docId;
+  const displayName = String(raw?.displayName || raw?.accountName || raw?.nickname || 'Player').trim() || 'Player';
+  const avatarUrl = String(raw?.avatarUrl || raw?.avatarId || 'avatar://preset_1').trim() || 'avatar://preset_1';
+  const vipLevel = intRange(raw?.vipLevel, 0, 0, 10);
+  const dateKeyRaw = String(raw?.dateKey || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(dateKeyRaw) ? dateKeyRaw : new Date().toISOString().slice(0, 10);
+  const todayTradeVolume = Math.max(0, round2(numOr(raw?.todayTradeVolume, 0)));
+  const todayProfit = round2(numOr(raw?.todayProfit, 0));
+  const fullBalance = Math.max(0, round2(numOr(raw?.fullBalance ?? raw?.amount, 0)));
+  const updatedAt = safeToDate(raw?.updatedAt ?? raw?.createdAt).toISOString();
+
+  return {
+    id: docId,
+    userId,
+    displayName,
+    avatarUrl,
+    vipLevel,
+    dateKey,
+    todayTradeVolume,
+    todayProfit,
+    fullBalance,
+    updatedAt,
+  };
+}
+
+/**
+ * Strictly builds `leaderboard/{userId}` payload per Android Firestore rules.
+ * NEVER includes `createdAt`.
+ */
+export function buildLeaderboardPayload(input: {
+  userId: string;
+  displayName: string;
+  avatarUrl: string;
+  vipLevel: number;
+  dateKey: string;
+  todayTradeVolume: number;
+  todayProfit: number;
+  fullBalance: number;
+}): Record<string, string | number | FieldValue> {
+  const userId = String(input.userId || '').trim();
+  const displayName = String(input.displayName || '').trim();
+  if (!userId) throw new Error('User ID is required for leaderboard entry.');
+  if (!displayName) throw new Error('Display name is required for leaderboard entry.');
+  const dateKey = String(input.dateKey || new Date().toISOString().slice(0, 10)).trim();
+  if (dateKey.length !== 10) throw new Error('dateKey must be YYYY-MM-DD (10 chars).');
+
+  const todayTradeVolume = Math.max(0, round2(Number(input.todayTradeVolume) || 0));
+  const todayProfit = round2(Number(input.todayProfit) || 0);
+  const fullBalance = Math.max(0, round2(Number(input.fullBalance) || 0));
+
+  return {
+    userId,
+    displayName,
+    avatarUrl: String(input.avatarUrl || 'avatar://preset_1').trim() || 'avatar://preset_1',
+    vipLevel: intRange(input.vipLevel, 0, 0, 10),
+    dateKey,
+    todayTradeVolume,
+    todayProfit,
+    fullBalance,
+    updatedAt: serverTimestamp(),
   };
 }

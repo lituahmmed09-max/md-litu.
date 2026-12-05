@@ -27,6 +27,8 @@ export interface WalletDoc {
   totalDeposit: number;
   totalWithdrawal: number;
   totalProfit: number;
+  totalLoss: number;
+  totalBetVolume: number;
   withdrawTurnoverRequired: number;
   createdAt?: string;
   updatedAt?: string;
@@ -138,24 +140,28 @@ export interface GiftCodeDoc {
 
 export interface WinningFeedDoc {
   id: string;
-  displayName: string;
-  market: string;
-  amount: number;
-  country: CountryCode;
-  rank: number;
-  active: boolean;
+  accountName: string;
+  avatarId: string;
+  vipLevel: number;
+  gameCode: WingoGameCode;
+  winningAmount: number;
+  enabled: boolean;
+  sortOrder: number;
   createdAt: string;
+  updatedAt: string;
 }
 
 export interface LeaderboardDoc {
   id: string;
+  userId: string;
   displayName: string;
-  market: string;
-  amount: number;
-  country: CountryCode;
-  rank: number;
-  active: boolean;
-  createdAt: string;
+  avatarUrl: string;
+  vipLevel: number;
+  dateKey: string;
+  todayTradeVolume: number;
+  todayProfit: number;
+  fullBalance: number;
+  updatedAt: string;
 }
 
 export interface ServiceRequestDoc {

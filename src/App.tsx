@@ -23,7 +23,6 @@ import {
   AVATAR_PRESETS,
   BRAND_LOGO_URL,
   DEFAULT_GLOBAL_CONFIG,
-  DEFAULT_SHOWCASE_ITEMS,
   formatCurrency,
   generateNumericUid,
   generateUserInviteCode,
@@ -35,9 +34,10 @@ import {
   DEFAULT_APP_CONFIG,
   mergeUserWithWallet,
   normalizeAppConfig,
+  normalizeLeaderboardEntry,
   normalizePaymentMethod,
-  normalizeShowcaseEntry,
   normalizeWalletDoc,
+  normalizeWinningFeedItem,
 } from './lib/androidSync';
 import { getSecondaryLanguageForCountry, getTranslations } from './lib/i18n';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -52,13 +52,14 @@ import { OwnerConsole } from './components/owner/OwnerConsole';
 import type {
   AppConfigDoc,
   LanguageCode,
+  LeaderboardDoc,
   PaymentMethodDoc,
   PlatformGlobalConfig,
   PromotionItem,
   UserProfile,
   WalletDoc,
   WingoInterval,
-  WinningShowcaseItem,
+  WinningFeedDoc,
 } from './types/rwin';
 
 type AppTab = 'home' | 'wingo' | 'wallet' | 'rewards' | 'promo' | 'account';
@@ -74,8 +75,8 @@ function RwinWorkspace() {
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodDoc[]>([]);
   const [gamesConfig, setGamesConfig] = useState<Record<string, Record<string, unknown>>>({});
   const [promotions, setPromotions] = useState<PromotionItem[]>([]);
-  const [winningFeedItems, setWinningFeedItems] = useState<WinningShowcaseItem[]>([]);
-  const [leaderboardItems, setLeaderboardItems] = useState<WinningShowcaseItem[]>([]);
+  const [winningFeedItems, setWinningFeedItems] = useState<WinningFeedDoc[]>([]);
+  const [leaderboardItems, setLeaderboardItems] = useState<LeaderboardDoc[]>([]);
 
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [wingoInterval, setWingoInterval] = useState<WingoInterval>('30s');
@@ -159,6 +160,8 @@ function RwinWorkspace() {
               totalDeposit: 0,
               totalWithdrawal: 0,
               totalProfit: 0,
+              totalLoss: 0,
+              totalBetVolume: 0,
               withdrawTurnoverRequired: 0,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -248,8 +251,8 @@ function RwinWorkspace() {
       (snap) => {
         setWinningFeedItems(
           snap.docs
-            .map((d) => normalizeShowcaseEntry(d.id, d.data() as Record<string, unknown>, 'winning_info'))
-            .sort((a, b) => a.rank - b.rank)
+            .map((d) => normalizeWinningFeedItem(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt.localeCompare(a.updatedAt))
         );
       },
       (err) => console.warn('winningFeed snapshot warning:', err)
@@ -260,8 +263,8 @@ function RwinWorkspace() {
       (snap) => {
         setLeaderboardItems(
           snap.docs
-            .map((d) => normalizeShowcaseEntry(d.id, d.data() as Record<string, unknown>, 'earnings_rank'))
-            .sort((a, b) => a.rank - b.rank)
+            .map((d) => normalizeLeaderboardEntry(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => b.todayTradeVolume - a.todayTradeVolume || b.fullBalance - a.fullBalance)
         );
       },
       (err) => console.warn('leaderboard snapshot warning:', err)
@@ -297,11 +300,6 @@ function RwinWorkspace() {
     }),
     [appConfig]
   );
-
-  const showcaseItems: WinningShowcaseItem[] = useMemo(() => {
-    const merged = [...winningFeedItems, ...leaderboardItems];
-    return merged.length > 0 ? merged : DEFAULT_SHOWCASE_ITEMS;
-  }, [leaderboardItems, winningFeedItems]);
 
   const handleChangeLanguage = async (nextLang: LanguageCode) => {
     setLanguage(nextLang);
@@ -464,7 +462,8 @@ function RwinWorkspace() {
             user={userProfile}
             globalConfig={globalConfig}
             language={effectiveLang}
-            showcaseItems={showcaseItems}
+            winningFeedItems={winningFeedItems}
+            leaderboardItems={leaderboardItems}
             onNavigateTab={(tab) => setActiveTab(tab)}
             onOpenWingoMarket={(interval) => {
               setWingoInterval(interval);

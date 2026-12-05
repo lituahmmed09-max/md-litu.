@@ -19,14 +19,23 @@ import {
 } from 'lucide-react';
 import { db } from '../../lib/firebase';
 import {
+  AVATAR_PRESETS,
   formatCurrency,
   formatLocalTime,
   generate20CharPromoCode,
+  maskDisplayName,
+  resolveAvatarUrl,
+  round2,
 } from '../../lib/constants';
-import { buildSafeAppConfigPayload } from '../../lib/androidSync';
+import {
+  buildLeaderboardPayload,
+  buildSafeAppConfigPayload,
+  buildWinningFeedPayload,
+} from '../../lib/androidSync';
 import {
   colorResultForNumber,
   colorResultToDots,
+  getGameSpecByCode,
   getWingoPeriodInfo,
   resolveWingoOutcome,
   sizeResultForNumber,
@@ -42,12 +51,14 @@ import type {
   CountryCode,
   GameResultDoc,
   LanguageCode,
+  LeaderboardDoc,
   PromoCode,
   PromotionItem,
   RoundOverrideDoc,
   SupportRequest,
   UserProfile,
-  WinningShowcaseItem,
+  WingoGameCode,
+  WinningFeedDoc,
 } from '../../types/rwin';
 
 interface OwnerSubPanelsProps {
@@ -55,17 +66,101 @@ interface OwnerSubPanelsProps {
   countryFilter: 'ALL' | CountryCode;
   adminUser: UserProfile;
   appConfig: AppConfigDoc;
+  users: UserProfile[];
   bets: BetOrder[];
   roundOverrides: RoundOverrideDoc[];
   gameResults: GameResultDoc[];
   promoCodes: PromoCode[];
   promotions: PromotionItem[];
-  winningFeedItems: WinningShowcaseItem[];
-  leaderboardItems: WinningShowcaseItem[];
+  winningFeedItems: WinningFeedDoc[];
+  leaderboardItems: LeaderboardDoc[];
   supportRequests: SupportRequest[];
   adminLogs: (AdminLogDoc & AuditLog)[];
   onSuccess: (msg: string) => void;
   onError: (err: unknown, context: string) => void;
+}
+
+const WINNING_PREFIXES = [
+  'Mem', 'HAB', 'RAK', 'TAN', 'SHA', 'NAZ', 'FAR', 'SIA',
+  'ARI', 'MAH', 'JAH', 'RUB', 'SOH', 'TAS', 'ZAY', 'KHA',
+  'IMR', 'SAJ', 'RIF', 'ASH', 'NOB', 'TOU', 'FAY', 'MAR',
+] as const;
+
+const WINNING_SUFFIXES = [
+  'IRT', 'SBS', 'RRI', 'HBR', 'PIU', 'LAM', 'BD1', 'VIP',
+  'PRO', 'WIN', 'K9P', '742', 'X18', 'M55', '309', 'W84',
+  '905', '417', '628', '831', 'Z44', 'T62', 'N19', 'Q73',
+] as const;
+
+const WINNING_AMOUNTS = [
+  78.40, 156.80, 192.08, 294.00, 300.00, 392.00, 490.00, 588.00,
+  686.00, 784.00, 882.00, 980.00, 1176.00, 1470.00, 1568.00, 1960.00,
+  2230.00, 2450.00, 2940.00, 3528.00, 4410.00, 5115.25, 6860.00, 8820.00,
+] as const;
+
+const WINNING_AVATAR_IDS = [
+  'avatar://preset_1',
+  'avatar://preset_2',
+  'avatar://preset_3',
+  'avatar://preset_4',
+] as const;
+
+const WINNING_GAME_CODES: WingoGameCode[] = [
+  'WINGO_30S',
+  'WINGO_1M',
+  'WINGO_3M',
+  'WINGO_5M',
+];
+
+function generateRandomWinningDraft(existingItems: WinningFeedDoc[]) {
+  const existingNames = new Set(
+    existingItems.map((i) => String(i.accountName || '').trim().toUpperCase())
+  );
+  const usedAmounts = new Set(
+    existingItems.map((i) => round2(Number(i.winningAmount || 0)))
+  );
+
+  let accountName = '';
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const p = WINNING_PREFIXES[Math.floor(Math.random() * WINNING_PREFIXES.length)];
+    const s = WINNING_SUFFIXES[Math.floor(Math.random() * WINNING_SUFFIXES.length)];
+    const candidate = `${p}***${s}`;
+    if (!existingNames.has(candidate.toUpperCase())) {
+      accountName = candidate;
+      break;
+    }
+  }
+  if (!accountName) {
+    const p = WINNING_PREFIXES[Math.floor(Math.random() * WINNING_PREFIXES.length)];
+    const s = WINNING_SUFFIXES[Math.floor(Math.random() * WINNING_SUFFIXES.length)];
+    accountName = `${p}***${s}${Math.floor(10 + Math.random() * 89)}`;
+  }
+
+  const unusedAmounts = WINNING_AMOUNTS.filter((amt) => !usedAmounts.has(round2(amt)));
+  let winningAmount: number;
+  if (unusedAmounts.length > 0) {
+    winningAmount = unusedAmounts[Math.floor(Math.random() * unusedAmounts.length)];
+  } else {
+    const base = WINNING_AMOUNTS[Math.floor(Math.random() * WINNING_AMOUNTS.length)];
+    const delta = Math.round((Math.random() * 180 + 12) * 100) / 100;
+    winningAmount = round2(base + delta);
+  }
+
+  const vipLevel = Math.floor(Math.random() * 5) + 1;
+  const gameCode = WINNING_GAME_CODES[Math.floor(Math.random() * WINNING_GAME_CODES.length)];
+  const avatarId: string = WINNING_AVATAR_IDS[Math.floor(Math.random() * WINNING_AVATAR_IDS.length)];
+  const maxSort = existingItems.reduce((acc, item) => Math.max(acc, item.sortOrder || 0), 0);
+  const sortOrder = Math.min(10000, maxSort + 1);
+
+  return {
+    accountName,
+    winningAmount: String(winningAmount),
+    vipLevel: String(vipLevel),
+    gameCode,
+    avatarId,
+    sortOrder: String(sortOrder),
+    enabled: true,
+  };
 }
 
 const COLOR_BADGE_MAP: Record<string, string> = {
@@ -79,6 +174,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   countryFilter,
   adminUser,
   appConfig,
+  users,
   bets,
   roundOverrides,
   gameResults,
@@ -116,14 +212,28 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   const [lockColorResult, setLockColorResult] = useState<AndroidColorResult>('RED');
   const [lockSaving, setLockSaving] = useState(false);
 
-  // --- Winning & Rank State ---
+  // --- Winning Information & Leaderboard State (1:1 Android Schema) ---
   const [winCat, setWinCat] = useState<'winning_info' | 'earnings_rank'>('winning_info');
-  const [winName, setWinName] = useState('');
-  const [winMarket, setWinMarket] = useState('WinGo 1Min');
-  const [winAmount, setWinAmount] = useState('2500');
-  const [winCountry, setWinCountry] = useState<CountryCode>('BD');
-  const [winRank, setWinRank] = useState('1');
-  const [winSaving, setWinSaving] = useState(false);
+  const [wfDraft, setWfDraft] = useState(() => generateRandomWinningDraft(winningFeedItems));
+  const [wfSaving, setWfSaving] = useState(false);
+
+  const todayUtcDate = new Date().toISOString().slice(0, 10);
+  const [lbUserId, setLbUserId] = useState('');
+  const [lbDisplayName, setLbDisplayName] = useState('');
+  const [lbAvatarUrl, setLbAvatarUrl] = useState('avatar://preset_1');
+  const [lbVipLevel, setLbVipLevel] = useState('1');
+  const [lbDateKey, setLbDateKey] = useState(todayUtcDate);
+  const [lbVolume, setLbVolume] = useState('5000');
+  const [lbProfit, setLbProfit] = useState('1200');
+  const [lbFullBalance, setLbFullBalance] = useState('15000');
+  const [lbSaving, setLbSaving] = useState(false);
+
+  useEffect(() => {
+    if (activeTab === 'winning') {
+      setWfDraft(generateRandomWinningDraft(winningFeedItems));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab]);
 
   // --- Promos & Gifts State ---
   const [newPromoModalOpen, setNewPromoModalOpen] = useState(false);
@@ -324,69 +434,191 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
     }
   };
 
-  const handleAddShowcase = async (e: React.FormEvent) => {
+  const handleShuffleWinningDraft = () => {
+    setWfDraft(generateRandomWinningDraft(winningFeedItems));
+  };
+
+  const handleSelectUserForWinningFeed = (uid: string) => {
+    const matched = users.find((u) => u.uid === uid);
+    if (!matched) return;
+    setWfDraft((prev) => ({
+      ...prev,
+      accountName: maskDisplayName(matched.nickname || matched.email || 'Player'),
+      vipLevel: String(Math.min(10, Math.max(1, matched.vipLevel || 1))),
+      avatarId: matched.avatarUrl || 'avatar://preset_1',
+    }));
+  };
+
+  const handleAddWinningFeed = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!winName.trim()) return;
-    setWinSaving(true);
-    const colName = winCat === 'winning_info' ? 'winningFeed' : 'leaderboard';
-    const docRef = doc(collection(db, colName));
+    setWfSaving(true);
+    const docRef = doc(collection(db, 'winningFeed'));
     try {
+      const payload = buildWinningFeedPayload(
+        {
+          accountName: wfDraft.accountName,
+          avatarId: wfDraft.avatarId,
+          vipLevel: Number(wfDraft.vipLevel) || 1,
+          gameCode: wfDraft.gameCode,
+          winningAmount: Number(wfDraft.winningAmount) || 0,
+          enabled: wfDraft.enabled,
+          sortOrder: Number(wfDraft.sortOrder) || 0,
+        },
+        true
+      );
       const batch = writeBatch(db);
-      batch.set(docRef, {
-        displayName: winName.trim(),
-        market: winMarket.trim() || 'WinGo 1Min',
-        amount: Math.max(0, Number(winAmount) || 0),
-        country: winCountry,
-        rank: Math.max(1, Math.trunc(Number(winRank) || 1)),
-        active: true,
-        createdAt: serverTimestamp(),
-      });
+      batch.set(docRef, payload);
       addAdminLogToBatch(
         batch,
-        'ADD_SHOWCASE',
-        colName,
+        'ADD_WINNING_FEED',
+        'winningFeed',
         docRef.id,
-        `${colName}: ${winName.trim()} (${winCountry} ${winAmount})`
+        `${wfDraft.accountName} · ${wfDraft.gameCode} · ${wfDraft.winningAmount}`
       );
       await batch.commit();
-      setWinName('');
-      onSuccess(`Added entry to ${colName}.`);
+      onSuccess(`Added ${wfDraft.accountName} to Winning Information.`);
+      const nextExisting = [
+        ...winningFeedItems,
+        {
+          id: docRef.id,
+          accountName: wfDraft.accountName,
+          avatarId: wfDraft.avatarId,
+          vipLevel: Math.min(10, Math.max(1, Math.trunc(Number(wfDraft.vipLevel) || 1))),
+          gameCode: wfDraft.gameCode,
+          winningAmount: round2(Number(wfDraft.winningAmount) || 0),
+          enabled: wfDraft.enabled,
+          sortOrder: Math.max(0, Math.trunc(Number(wfDraft.sortOrder) || 0)),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+      setWfDraft(generateRandomWinningDraft(nextExisting));
     } catch (err) {
-      onError(err, colName);
+      onError(err, 'winningFeed');
     } finally {
-      setWinSaving(false);
+      setWfSaving(false);
     }
   };
 
-  const handleToggleShowcase = async (colName: 'winningFeed' | 'leaderboard', item: WinningShowcaseItem) => {
+  const handleToggleWinningFeed = async (item: WinningFeedDoc) => {
     try {
+      const payload = buildWinningFeedPayload(
+        {
+          accountName: item.accountName,
+          avatarId: item.avatarId,
+          vipLevel: item.vipLevel,
+          gameCode: item.gameCode,
+          winningAmount: item.winningAmount,
+          enabled: !item.enabled,
+          sortOrder: item.sortOrder,
+        },
+        false
+      );
       const batch = writeBatch(db);
-      batch.update(doc(db, colName, item.id), {
-        active: !item.active,
-      });
+      batch.update(doc(db, 'winningFeed', item.id), payload);
       addAdminLogToBatch(
         batch,
-        'TOGGLE_SHOWCASE',
-        colName,
+        'TOGGLE_WINNING_FEED',
+        'winningFeed',
         item.id,
-        `${item.displayName} active=${!item.active}`
+        `${item.accountName} enabled=${!item.enabled}`
       );
       await batch.commit();
-      onSuccess(`${item.displayName} updated.`);
+      onSuccess(`${item.accountName} ${!item.enabled ? 'enabled' : 'hidden'}.`);
     } catch (err) {
-      onError(err, `${colName}/${item.id}`);
+      onError(err, `winningFeed/${item.id}`);
     }
   };
 
-  const handleDeleteShowcase = async (colName: 'winningFeed' | 'leaderboard', item: WinningShowcaseItem) => {
+  const handleDeleteWinningFeed = async (item: WinningFeedDoc) => {
     try {
       const batch = writeBatch(db);
-      batch.delete(doc(db, colName, item.id));
-      addAdminLogToBatch(batch, 'DELETE_SHOWCASE', colName, item.id, `Deleted ${item.displayName}`);
+      batch.delete(doc(db, 'winningFeed', item.id));
+      addAdminLogToBatch(
+        batch,
+        'DELETE_WINNING_FEED',
+        'winningFeed',
+        item.id,
+        `Deleted ${item.accountName}`
+      );
       await batch.commit();
-      onSuccess(`Deleted ${item.displayName}.`);
+      onSuccess(`Deleted ${item.accountName} from Winning Information.`);
     } catch (err) {
-      onError(err, `${colName}/${item.id}`);
+      onError(err, `winningFeed/${item.id}`);
+    }
+  };
+
+  const handleSelectUserForLeaderboard = (uid: string) => {
+    const matched = users.find((u) => u.uid === uid);
+    if (!matched) return;
+    setLbUserId(matched.uid);
+    setLbDisplayName(matched.nickname || matched.email || 'Player');
+    setLbAvatarUrl(matched.avatarUrl || 'avatar://preset_1');
+    setLbVipLevel(String(Math.min(10, Math.max(0, matched.vipLevel || 0))));
+    setLbFullBalance(String(round2(matched.balance || 0)));
+  };
+
+  const handleEditLeaderboardEntry = (entry: LeaderboardDoc) => {
+    setLbUserId(entry.userId);
+    setLbDisplayName(entry.displayName);
+    setLbAvatarUrl(entry.avatarUrl);
+    setLbVipLevel(String(entry.vipLevel));
+    setLbDateKey(entry.dateKey);
+    setLbVolume(String(entry.todayTradeVolume));
+    setLbProfit(String(entry.todayProfit));
+    setLbFullBalance(String(entry.fullBalance));
+  };
+
+  const handleSaveLeaderboard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLbSaving(true);
+    const targetUid = lbUserId.trim();
+    try {
+      const payload = buildLeaderboardPayload({
+        userId: targetUid,
+        displayName: lbDisplayName,
+        avatarUrl: lbAvatarUrl,
+        vipLevel: Number(lbVipLevel) || 0,
+        dateKey: lbDateKey,
+        todayTradeVolume: Number(lbVolume) || 0,
+        todayProfit: Number(lbProfit) || 0,
+        fullBalance: Number(lbFullBalance) || 0,
+      });
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'leaderboard', targetUid), payload);
+      addAdminLogToBatch(
+        batch,
+        'UPSERT_LEADERBOARD',
+        'leaderboard',
+        targetUid,
+        `${lbDisplayName.trim()} · Vol ${lbVolume} · Bal ${lbFullBalance}`
+      );
+      await batch.commit();
+      onSuccess(`Saved leaderboard entry for ${maskDisplayName(lbDisplayName)}.`);
+      setLbUserId('');
+      setLbDisplayName('');
+    } catch (err) {
+      onError(err, `leaderboard/${targetUid || 'entry'}`);
+    } finally {
+      setLbSaving(false);
+    }
+  };
+
+  const handleDeleteLeaderboard = async (entry: LeaderboardDoc) => {
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'leaderboard', entry.id));
+      addAdminLogToBatch(
+        batch,
+        'DELETE_LEADERBOARD',
+        'leaderboard',
+        entry.id,
+        `Deleted leaderboard entry ${entry.displayName} (${entry.userId})`
+      );
+      await batch.commit();
+      onSuccess(`Deleted ${maskDisplayName(entry.displayName)} from leaderboard.`);
+    } catch (err) {
+      onError(err, `leaderboard/${entry.id}`);
     }
   };
 
@@ -963,125 +1195,517 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   }
 
   if (activeTab === 'winning') {
-    const combinedItems = [
-      ...winningFeedItems.map((i) => ({ ...i, colName: 'winningFeed' as const })),
-      ...leaderboardItems.map((i) => ({ ...i, colName: 'leaderboard' as const })),
-    ].filter((i) => countryFilter === 'ALL' || i.country === countryFilter);
+    const activeCountry: CountryCode = countryFilter === 'IN' ? 'IN' : 'BD';
+    const sortedWinningFeed = [...winningFeedItems].sort(
+      (a, b) => a.sortOrder - b.sortOrder || b.updatedAt.localeCompare(a.updatedAt)
+    );
+    const sortedLeaderboard = [...leaderboardItems].sort(
+      (a, b) => b.todayTradeVolume - a.todayTradeVolume || b.fullBalance - a.fullBalance
+    );
 
     return (
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <form
-          onSubmit={handleAddShowcase}
-          className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-5 space-y-3.5"
-        >
-          <div className="flex items-center gap-2">
-            <Award className="w-5 h-5 text-[#CA8A04]" />
-            <h3 className="text-base font-extrabold text-slate-900">Add Showcase Entry</h3>
-          </div>
-          <select
-            value={winCat}
-            onChange={(e) => setWinCat(e.target.value as 'winning_info' | 'earnings_rank')}
-            className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
-          >
-            <option value="winning_info">Winning Information (`winningFeed`)</option>
-            <option value="earnings_rank">Today&apos;s Earnings Chart (`leaderboard`)</option>
-          </select>
-          <input
-            type="text"
-            required
-            value={winName}
-            onChange={(e) => setWinName(e.target.value)}
-            placeholder="Player display name (auto-masked on Home)"
-            className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
-          />
-          <div className="grid grid-cols-2 gap-2.5">
-            <select
-              value={winCountry}
-              onChange={(e) => setWinCountry(e.target.value as CountryCode)}
-              className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
-            >
-              <option value="BD">Bangladesh (৳)</option>
-              <option value="IN">India (₹)</option>
-            </select>
-            <input
-              type="text"
-              value={winMarket}
-              onChange={(e) => setWinMarket(e.target.value)}
-              placeholder="Market (e.g. WinGo 1Min)"
-              className="h-10 px-3 rounded-xl border border-slate-200 text-xs"
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-2.5">
-            <input
-              type="number"
-              required
-              value={winAmount}
-              onChange={(e) => setWinAmount(e.target.value)}
-              placeholder="Amount"
-              className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
-            />
-            <input
-              type="number"
-              required
-              value={winRank}
-              onChange={(e) => setWinRank(e.target.value)}
-              placeholder="Rank"
-              className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono"
-            />
-          </div>
+      <div className="space-y-4">
+        {/* Sub-mode Toggle */}
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            type="submit"
-            disabled={winSaving}
-            className="w-full h-10 rounded-xl bg-slate-900 text-white text-xs font-bold disabled:opacity-60"
+            type="button"
+            onClick={() => setWinCat('winning_info')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors ${
+              winCat === 'winning_info'
+                ? 'bg-slate-900 text-white'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+            }`}
           >
-            {winSaving ? 'Saving...' : 'Add Entry'}
+            Winning Information (`winningFeed` · {winningFeedItems.length})
           </button>
-        </form>
-
-        <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 p-5">
-          <h3 className="text-base font-extrabold text-slate-900 mb-3">
-            Live Winning Feed & Leaderboard ({combinedItems.length})
-          </h3>
-          <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto">
-            {combinedItems.length === 0 ? (
-              <p className="text-xs text-slate-400 py-8 text-center">No entries added yet.</p>
-            ) : (
-              combinedItems.map((item) => (
-                <div key={`${item.colName}_${item.id}`} className="py-3 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-xs font-bold text-slate-900">
-                      #{item.rank} · {item.displayName} ({item.country})
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      {item.colName === 'winningFeed' ? 'Winning Feed' : 'Earnings Rank'} · {item.market}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-mono font-bold text-[#16A34A]">
-                      {formatCurrency(item.amount, item.country)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleShowcase(item.colName, item)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
-                        item.active ? 'bg-emerald-50 text-[#16A34A]' : 'bg-slate-100 text-slate-500'
-                      }`}
-                    >
-                      {item.active ? 'Active' : 'Hidden'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteShowcase(item.colName, item)}
-                      className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={() => setWinCat('earnings_rank')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors ${
+              winCat === 'earnings_rank'
+                ? 'bg-slate-900 text-white'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            Today&apos;s Earnings Chart (`leaderboard` · {leaderboardItems.length})
+          </button>
         </div>
+
+        {winCat === 'winning_info' ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <form
+              onSubmit={handleAddWinningFeed}
+              className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-5 space-y-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Award className="w-5 h-5 text-[#CA8A04]" />
+                  <h3 className="text-base font-extrabold text-slate-900">Add Winning Information</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleShuffleWinningDraft}
+                  className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>New / Shuffle</span>
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Quick-fill from Registered User (optional)
+                </label>
+                <select
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value) handleSelectUserForWinningFeed(e.target.value);
+                  }}
+                  className="w-full h-9 px-3 rounded-xl border border-slate-200 text-xs bg-slate-50"
+                >
+                  <option value="">-- Pick player to auto-mask name --</option>
+                  {users.slice(0, 60).map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.nickname} ({u.numericUid}) · VIP {u.vipLevel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Account Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={wfDraft.accountName}
+                    onChange={(e) => setWfDraft((p) => ({ ...p, accountName: e.target.value }))}
+                    placeholder="Mem***IRT"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Winning Amount</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    value={wfDraft.winningAmount}
+                    onChange={(e) => setWfDraft((p) => ({ ...p, winningAmount: e.target.value }))}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Game Market</label>
+                  <select
+                    value={wfDraft.gameCode}
+                    onChange={(e) =>
+                      setWfDraft((p) => ({ ...p, gameCode: e.target.value as WingoGameCode }))
+                    }
+                    className="w-full h-10 px-2.5 rounded-xl border border-slate-200 text-xs font-bold"
+                  >
+                    {WINGO_GAMES.map((g) => (
+                      <option key={g.gameCode} value={g.gameCode}>
+                        {g.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">VIP (1–10)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    required
+                    value={wfDraft.vipLevel}
+                    onChange={(e) => setWfDraft((p) => ({ ...p, vipLevel: e.target.value }))}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Sort Order</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000}
+                    required
+                    value={wfDraft.sortOrder}
+                    onChange={(e) => setWfDraft((p) => ({ ...p, sortOrder: e.target.value }))}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1.5">Avatar Preset</label>
+                <div className="grid grid-cols-4 gap-2">
+                  {WINNING_AVATAR_IDS.map((presetId, idx) => {
+                    const selected = wfDraft.avatarId === presetId;
+                    return (
+                      <button
+                        key={presetId}
+                        type="button"
+                        onClick={() => setWfDraft((p) => ({ ...p, avatarId: presetId }))}
+                        className={`p-2 rounded-xl border flex flex-col items-center gap-1 transition-colors ${
+                          selected ? 'border-[#D99B00] bg-amber-50' : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <img
+                          src={resolveAvatarUrl(presetId)}
+                          alt={`Preset ${idx + 1}`}
+                          className="w-8 h-8 rounded-lg object-cover"
+                        />
+                        <span className="text-[10px] font-mono font-bold text-slate-700">#{idx + 1}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
+                <span className="text-xs font-bold text-slate-800">Enabled on Home Ticker</span>
+                <input
+                  type="checkbox"
+                  checked={wfDraft.enabled}
+                  onChange={(e) => setWfDraft((p) => ({ ...p, enabled: e.target.checked }))}
+                  className="w-4 h-4 accent-slate-900"
+                />
+              </label>
+
+              <button
+                type="submit"
+                disabled={wfSaving}
+                className="w-full h-11 rounded-xl font-bold text-xs text-slate-950 shadow-xs disabled:opacity-60"
+                style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
+              >
+                {wfSaving ? 'Saving...' : 'Publish Winning Feed Entry'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 p-5">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Live Winning Feed ({sortedWinningFeed.length})
+                </h3>
+                <span className="text-[11px] text-slate-400 font-mono">
+                  Rolls 5 cards upward on Home
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
+                {sortedWinningFeed.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-8 text-center">No winning feed entries yet.</p>
+                ) : (
+                  sortedWinningFeed.map((item) => {
+                    const spec = getGameSpecByCode(item.gameCode);
+                    return (
+                      <div key={item.id} className="py-3 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <img
+                            src={resolveAvatarUrl(item.avatarId)}
+                            alt={item.accountName}
+                            className="w-9 h-9 rounded-xl object-cover border border-slate-200 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-bold text-slate-900 truncate">
+                                {item.accountName}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-mono font-bold">
+                                VIP {item.vipLevel}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-mono font-bold">
+                                {spec.shortLabel}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400">
+                                #{item.sortOrder}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">{spec.label}</div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-xs font-mono font-extrabold text-[#16A34A]">
+                            {formatCurrency(item.winningAmount, activeCountry)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleWinningFeed(item)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                              item.enabled
+                                ? 'bg-emerald-50 text-[#16A34A]'
+                                : 'bg-slate-100 text-slate-500'
+                            }`}
+                          >
+                            {item.enabled ? 'Enabled' : 'Hidden'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteWinningFeed(item)}
+                            className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <form
+              onSubmit={handleSaveLeaderboard}
+              className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-5 space-y-3.5"
+            >
+              <div className="flex items-center gap-2">
+                <Award className="w-5 h-5 text-[#CA8A04]" />
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Manage Leaderboard (`leaderboard/{'{userId}'}`)
+                </h3>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Pick Registered Player (fills UID, name, VIP & balance)
+                </label>
+                <select
+                  value={users.some((u) => u.uid === lbUserId) ? lbUserId : ''}
+                  onChange={(e) => {
+                    if (e.target.value) handleSelectUserForLeaderboard(e.target.value);
+                  }}
+                  className="w-full h-9 px-3 rounded-xl border border-slate-200 text-xs bg-slate-50"
+                >
+                  <option value="">-- Select Registered User --</option>
+                  {users.slice(0, 80).map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.nickname} (UID {u.numericUid}) · {formatCurrency(u.balance, u.country)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    User ID (Doc Key)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={lbUserId}
+                    onChange={(e) => setLbUserId(e.target.value)}
+                    placeholder="Firebase Auth UID"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Display Name (masked on Home)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={lbDisplayName}
+                    onChange={(e) => setLbDisplayName(e.target.value)}
+                    placeholder="Player full name"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
+                  />
+                </div>
+              </div>
+
+              {lbDisplayName.trim() && (
+                <div className="text-[11px] text-slate-500 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-100">
+                  Home preview:{' '}
+                  <strong className="font-mono text-slate-900">{maskDisplayName(lbDisplayName)}</strong>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">VIP (0–10)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    required
+                    value={lbVipLevel}
+                    onChange={(e) => setLbVipLevel(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Date Key (YYYY-MM-DD)
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={lbDateKey}
+                    onChange={(e) => setLbDateKey(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Today Volume</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    required
+                    value={lbVolume}
+                    onChange={(e) => setLbVolume(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Today Profit</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    value={lbProfit}
+                    onChange={(e) => setLbProfit(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">Full Balance</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    required
+                    value={lbFullBalance}
+                    onChange={(e) => setLbFullBalance(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1.5">Avatar</label>
+                <div className="grid grid-cols-4 gap-2">
+                  {AVATAR_PRESETS.map((preset, idx) => {
+                    const presetUri = `avatar://preset_${idx + 1}`;
+                    const selected = lbAvatarUrl === presetUri || lbAvatarUrl === preset.url;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setLbAvatarUrl(presetUri)}
+                        className={`p-2 rounded-xl border flex flex-col items-center gap-1 transition-colors ${
+                          selected ? 'border-[#D99B00] bg-amber-50' : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <img
+                          src={preset.url}
+                          alt={preset.label}
+                          className="w-8 h-8 rounded-lg object-cover"
+                        />
+                        <span className="text-[10px] font-mono font-bold text-slate-700">#{idx + 1}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={lbSaving}
+                className="w-full h-11 rounded-xl font-bold text-xs text-slate-950 shadow-xs disabled:opacity-60"
+                style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
+              >
+                {lbSaving ? 'Saving...' : 'Save Leaderboard Entry'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 p-5">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Today&apos;s Earnings Leaderboard ({sortedLeaderboard.length})
+                </h3>
+                <span className="text-[11px] text-slate-400 font-mono">
+                  Sorted by todayTradeVolume desc
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
+                {sortedLeaderboard.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-8 text-center">No leaderboard entries yet.</p>
+                ) : (
+                  sortedLeaderboard.map((entry, idx) => (
+                    <div key={entry.id} className="py-3 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={`px-2 h-7 rounded-lg font-mono text-[11px] font-extrabold flex items-center justify-center shrink-0 ${
+                            idx === 0
+                              ? 'bg-[#FACC15] text-slate-950'
+                              : idx === 1
+                                ? 'bg-slate-200 text-slate-800'
+                                : idx === 2
+                                  ? 'bg-amber-100 text-amber-900'
+                                  : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          NO{idx + 1}
+                        </span>
+                        <img
+                          src={resolveAvatarUrl(entry.avatarUrl)}
+                          alt={entry.displayName}
+                          className="w-8 h-8 rounded-xl object-cover border border-slate-200 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-bold text-slate-900 truncate">
+                              {maskDisplayName(entry.displayName)}
+                            </span>
+                            <span className="text-[10px] text-slate-400 truncate">
+                              ({entry.displayName})
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-mono font-bold">
+                              VIP {entry.vipLevel}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                            Vol {formatCurrency(entry.todayTradeVolume, activeCountry)} · {entry.dateKey}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs font-mono font-extrabold text-slate-900">
+                          {formatCurrency(entry.fullBalance, activeCountry)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleEditLeaderboardEntry(entry)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] font-bold text-slate-800"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteLeaderboard(entry)}
+                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

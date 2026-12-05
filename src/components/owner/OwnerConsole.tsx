@@ -55,6 +55,7 @@ import type {
   CountryCode,
   DepositOrder,
   GameResultDoc,
+  LeaderboardDoc,
   PaymentMethodDoc,
   PlatformCountryConfig,
   PlatformGlobalConfig,
@@ -64,7 +65,7 @@ import type {
   SupportRequest,
   UserProfile,
   WalletDoc,
-  WinningShowcaseItem,
+  WinningFeedDoc,
   WithdrawalOrder,
 } from '../../types/rwin';
 
@@ -77,8 +78,8 @@ interface OwnerConsoleProps {
   bdConfig: PlatformCountryConfig;
   inConfig: PlatformCountryConfig;
   promotions: PromotionItem[];
-  winningFeedItems: WinningShowcaseItem[];
-  leaderboardItems: WinningShowcaseItem[];
+  winningFeedItems: WinningFeedDoc[];
+  leaderboardItems: LeaderboardDoc[];
   onExit: () => void;
 }
 
@@ -2350,6 +2351,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
             countryFilter={countryFilter}
             adminUser={adminUser}
             appConfig={appConfig}
+            users={users}
             bets={bets}
             roundOverrides={roundOverrides}
             gameResults={gameResults}
