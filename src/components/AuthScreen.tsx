@@ -8,9 +8,9 @@ import {
   setPersistence,
   signInWithEmailAndPassword,
 } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { Check, Eye, EyeOff, Globe, Lock, Mail, Ticket } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import {
   AVATAR_PRESETS,
   BRAND_LOGO_URL,
@@ -19,7 +19,7 @@ import {
   OWNER_EMAIL,
 } from '../lib/constants';
 import { getSecondaryLanguageForCountry, getTranslations } from '../lib/i18n';
-import type { CountryCode, InviteCodeRecord, LanguageCode, UserProfile } from '../types/rwin';
+import type { CountryCode, InviteCodeRecord, LanguageCode } from '../types/rwin';
 
 interface AuthScreenProps {
   initialRefCode?: string;
@@ -79,7 +79,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
           uid,
           email: email.toLowerCase(),
           role: 'SUPER_ADMIN',
-          updatedAt: new Date().toISOString(),
+          updatedAt: serverTimestamp(),
         },
         { merge: true }
       );
@@ -143,15 +143,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
       }
 
       const cred = await signInWithEmailAndPassword(auth, email, loginPassword);
-      const userSnap = await getDoc(doc(db, 'users', cred.user.uid));
+      const [userSnap, walletSnap] = await Promise.all([
+        getDoc(doc(db, 'users', cred.user.uid)),
+        getDoc(doc(db, 'wallets', cred.user.uid)),
+      ]);
 
       if (!userSnap.exists()) {
-        const now = new Date().toISOString();
         const isOwnerUser = email === OWNER_EMAIL.toLowerCase();
         const numericUid = generateNumericUid();
         const ownCode = generateUserInviteCode();
-        const fallbackProfile: UserProfile = {
+        await setDoc(doc(db, 'users', cred.user.uid), {
+          userId: cred.user.uid,
           uid: cred.user.uid,
+          rwinId: numericUid,
           numericUid,
           email,
           nickname: email.split('@')[0].slice(0, 20) || 'Player',
@@ -161,29 +165,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
           language,
           role: isOwnerUser ? 'SUPER_ADMIN' : 'user',
           status: 'active',
+          referralCode: ownCode,
           inviteCode: ownCode,
-          referralChain: [],
-          balance: 0,
-          vaultBalance: 0,
-          turnoverRequired: 0,
-          totalDeposit: 0,
-          totalWithdraw: 0,
-          totalBet: 0,
           vipLevel: 0,
-          dailyCheckInStreak: 0,
-          todayWithdrawCount: 0,
-          savedAccounts: [],
-          createdAt: now,
-          updatedAt: now,
-        };
-        await setDoc(doc(db, 'users', cred.user.uid), fallbackProfile);
-        await setDoc(doc(db, 'inviteCodes', ownCode), {
-          code: ownCode,
-          ownerUid: cred.user.uid,
-          ownerNumericUid: numericUid,
-          referralChain: [],
-          active: true,
-          createdAt: now,
+          checkInStreak: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!walletSnap.exists()) {
+        await setDoc(doc(db, 'wallets', cred.user.uid), {
+          userId: cred.user.uid,
+          availableBalance: 0,
+          lockedBalance: 0,
+          vaultBalance: 0,
+          totalBalance: 0,
+          totalDeposit: 0,
+          totalWithdrawal: 0,
+          totalProfit: 0,
+          withdrawTurnoverRequired: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
       }
 
@@ -276,48 +279,56 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
         }
       }
 
-      const now = new Date().toISOString();
       const numericUid = generateNumericUid();
       const ownCode = generateUserInviteCode();
       const defaultNickname = email.split('@')[0].replace(/[^a-zA-Z0-9_ ]/g, '').slice(0, 20) || `Player${numericUid.slice(-4)}`;
-
-      const profile: UserProfile = {
-        uid: cred.user.uid,
-        numericUid,
-        email,
-        nickname: defaultNickname.length >= 2 ? defaultNickname : `RWIN${numericUid.slice(-4)}`,
-        avatarUrl: AVATAR_PRESETS[0].url,
-        country,
-        currency: country === 'BD' ? 'BDT' : 'INR',
-        language,
-        role: isOwnerEmail ? 'SUPER_ADMIN' : 'user',
-        status: 'active',
-        inviteCode: ownCode,
-        ...(referrerUid ? { referredByUid: referrerUid, referredByCode: cleanedInvite } : {}),
-        referralChain: referrerChain,
-        balance: 0,
-        vaultBalance: 0,
-        turnoverRequired: 0,
-        totalDeposit: 0,
-        totalWithdraw: 0,
-        totalBet: 0,
-        vipLevel: 0,
-        dailyCheckInStreak: 0,
-        todayWithdrawCount: 0,
-        savedAccounts: [],
-        createdAt: now,
-        updatedAt: now,
-      };
+      const safeNickname = defaultNickname.length >= 2 ? defaultNickname : `RWIN${numericUid.slice(-4)}`;
 
       try {
-        await setDoc(doc(db, 'users', cred.user.uid), profile);
+        await setDoc(doc(db, 'users', cred.user.uid), {
+          userId: cred.user.uid,
+          uid: cred.user.uid,
+          rwinId: numericUid,
+          numericUid,
+          email,
+          nickname: safeNickname,
+          avatarUrl: AVATAR_PRESETS[0].url,
+          country,
+          currency: country === 'BD' ? 'BDT' : 'INR',
+          language,
+          role: isOwnerEmail ? 'SUPER_ADMIN' : 'user',
+          status: 'active',
+          referralCode: ownCode,
+          inviteCode: ownCode,
+          ...(referrerUid ? { referredByUid: referrerUid, referredByCode: cleanedInvite } : {}),
+          referralChain: referrerChain,
+          vipLevel: 0,
+          checkInStreak: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        await setDoc(doc(db, 'wallets', cred.user.uid), {
+          userId: cred.user.uid,
+          availableBalance: 0,
+          lockedBalance: 0,
+          vaultBalance: 0,
+          totalBalance: 0,
+          totalDeposit: 0,
+          totalWithdrawal: 0,
+          totalProfit: 0,
+          withdrawTurnoverRequired: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
         await setDoc(doc(db, 'inviteCodes', ownCode), {
           code: ownCode,
           ownerUid: cred.user.uid,
           ownerNumericUid: numericUid,
           referralChain: referrerChain,
           active: true,
-          createdAt: now,
+          createdAt: new Date().toISOString(),
         });
 
         if (referrerUid) {
@@ -327,18 +338,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
             referrerUid,
             referredUid: cred.user.uid,
             referredNumericUid: numericUid,
-            referredNickname: profile.nickname,
+            referredNickname: safeNickname,
             country,
             vipLevel: 0,
             totalCommission: 0,
-            createdAt: now,
+            createdAt: new Date().toISOString(),
           });
         }
 
         await ensureOwnerAdminRecord(cred.user.uid, email);
         onAuthComplete();
       } catch (writeErr) {
-        handleFirestoreError(writeErr, OperationType.WRITE, `users/${cred.user.uid}`);
+        setErrorMsg(writeErr instanceof Error ? writeErr.message : 'Unable to save user profile.');
       }
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';

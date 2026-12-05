@@ -4,9 +4,11 @@ export type LanguageCode = 'EN' | 'BN' | 'HI';
 export type UserRole = 'user' | 'SUPER_ADMIN';
 export type UserStatus = 'active' | 'suspended';
 export type WingoInterval = '30s' | '1m' | '3m' | '5m';
+export type WingoGameCode = 'WINGO_30S' | 'WINGO_1M' | 'WINGO_3M' | 'WINGO_5M';
 export type WingoColor = 'GREEN' | 'RED' | 'VIOLET';
 export type WingoSize = 'BIG' | 'SMALL';
 export type PaymentMethod = 'bkash' | 'nagad' | 'upi' | 'bank' | 'usdt';
+export type AndroidPaymentMethod = 'NAGAD' | 'BKASH' | 'UPI' | 'BANK' | 'USDT';
 
 export interface SavedPayoutAccount {
   id: string;
@@ -14,6 +16,163 @@ export interface SavedPayoutAccount {
   accountNumber: string;
   accountMeta?: string;
   createdAt: string;
+}
+
+export interface WalletDoc {
+  userId: string;
+  availableBalance: number;
+  lockedBalance: number;
+  vaultBalance: number;
+  totalBalance: number;
+  totalDeposit: number;
+  totalWithdrawal: number;
+  totalProfit: number;
+  withdrawTurnoverRequired: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AppConfigDoc {
+  platformName: string;
+  announcement: string;
+  supportContact: string;
+  defaultLanguage: LanguageCode;
+  realMoneyEnabled: boolean;
+  demoModeBanner: string;
+  usdtWalletSubtitle: string;
+  walletAllowBkash: boolean;
+  walletAllowNagad: boolean;
+  walletAllowUsdt: boolean;
+  walletAllowUpi: boolean;
+  walletAllowBank: boolean;
+  usdtDepositRate: number;
+  usdtWithdrawRate: number;
+  bkashMinWithdraw: number;
+  bkashMaxWithdraw: number;
+  nagadMinWithdraw: number;
+  nagadMaxWithdraw: number;
+  usdtMinWithdraw: number;
+  usdtMaxWithdraw: number;
+  usdtInrDepositRate: number;
+  usdtInrWithdrawRate: number;
+  upiMinWithdraw: number;
+  upiMaxWithdraw: number;
+  bankMinWithdraw: number;
+  bankMaxWithdraw: number;
+  usdtInrMinWithdraw: number;
+  usdtInrMaxWithdraw: number;
+  dailyRewardBd: number;
+  dailyRewardIn: number;
+  dailyRewardStepBd: number;
+  dailyRewardStepIn: number;
+  maxMobileWalletsPerUser: number;
+  maxUsdtWalletsPerUser: number;
+  maxIndiaWalletsPerUser: number;
+  dailyWithdrawLimitBd: number;
+  dailyWithdrawLimitIn: number;
+  updatedAt?: string;
+}
+
+export interface PaymentMethodDoc {
+  id: string;
+  method: AndroidPaymentMethod;
+  country: 'BD' | 'IN' | 'ALL';
+  channel: string;
+  accountNumber: string;
+  instructions: string;
+  minDeposit: number;
+  maxDeposit: number;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RoundOverrideDoc {
+  id: string;
+  roundId: string;
+  gameCode: WingoGameCode;
+  periodId: string;
+  winningNumber: number;
+  sizeResult: WingoSize;
+  colorResult: 'GREEN' | 'RED' | 'GREEN_VIOLET' | 'RED_VIOLET';
+  setByAdminUid?: string;
+  updatedAt?: string;
+}
+
+export interface GameResultDoc {
+  id: string;
+  roundId: string;
+  gameCode: WingoGameCode;
+  periodId: string;
+  winningNumber: number;
+  sizeResult: WingoSize;
+  colorResult: 'GREEN' | 'RED' | 'GREEN_VIOLET' | 'RED_VIOLET';
+  source?: string;
+  proofHash?: string;
+  settledAt?: string;
+  updatedAt?: string;
+}
+
+export interface AdminLogDoc {
+  id: string;
+  adminUid: string;
+  adminEmail: string;
+  action: string;
+  targetType?: string;
+  targetId: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface GiftCodeDoc {
+  id: string;
+  code: string;
+  amountBD: number;
+  amountIN: number;
+  country: 'ALL' | 'BD' | 'IN';
+  maxUses: number;
+  usedCount: number;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface WinningFeedDoc {
+  id: string;
+  displayName: string;
+  market: string;
+  amount: number;
+  country: CountryCode;
+  rank: number;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface LeaderboardDoc {
+  id: string;
+  displayName: string;
+  market: string;
+  amount: number;
+  country: CountryCode;
+  rank: number;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface ServiceRequestDoc {
+  id: string;
+  userId: string;
+  numericUid: string;
+  nickname: string;
+  country: CountryCode;
+  category: string;
+  subject: string;
+  message: string;
+  orderNo?: string;
+  screenshotDataUrl?: string;
+  status: 'PENDING' | 'RESOLVED' | 'REJECTED';
+  adminReply?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface UserProfile {
@@ -32,11 +191,14 @@ export interface UserProfile {
   referredByCode?: string;
   referralChain?: string[];
   balance: number;
+  lockedBalance?: number;
   vaultBalance: number;
+  totalBalance?: number;
   turnoverRequired: number;
   totalDeposit?: number;
   totalWithdraw?: number;
   totalBet?: number;
+  totalProfit?: number;
   vipLevel: number;
   dailyCheckInLastDate?: string;
   dailyCheckInStreak?: number;
@@ -84,8 +246,12 @@ export interface CommissionRecord {
 }
 
 export interface PaymentChannelConfig {
+  docId?: string;
   method: PaymentMethod;
+  androidMethod: AndroidPaymentMethod;
   label: string;
+  channel: string;
+  country: 'BD' | 'IN' | 'ALL';
   enabled: boolean;
   accountNumber: string;
   accountName: string;
@@ -135,6 +301,7 @@ export interface PlatformGlobalConfig {
 
 export interface WingoRound {
   id: string;
+  gameCode: WingoGameCode;
   interval: WingoInterval;
   periodId: string;
   status: 'open' | 'locked' | 'settled';
@@ -142,49 +309,67 @@ export interface WingoRound {
   number: number;
   size: WingoSize;
   colors: WingoColor[];
+  colorResult?: 'GREEN' | 'RED' | 'GREEN_VIOLET' | 'RED_VIOLET';
+  source?: string;
+  proofHash?: string;
   settledAt?: string;
   updatedAt: string;
 }
 
 export interface BetOrder {
   id: string;
+  userId: string;
   uid: string;
   numericUid: string;
   nickname: string;
   country: CountryCode;
   currency: CurrencyCode;
+  gameCode: WingoGameCode;
   interval: WingoInterval;
   periodId: string;
   roundId: string;
-  betType: 'COLOR' | 'SIZE' | 'NUMBER';
+  betType: string;
   selection: string;
+  baseAmount: number;
+  multiplier: number;
+  stakeAmount: number;
   amount: number;
   fee: number;
   contractAmount: number;
-  multiplier: number;
-  status: 'pending' | 'won' | 'lost';
+  payoutRate: number;
+  potentialGrossPayout: number;
+  grossPayout: number;
+  netProfit: number;
+  status: 'PENDING' | 'WON' | 'LOST';
+  settled: boolean;
   payout: number;
+  winningNumber?: number;
+  winningSize?: WingoSize;
+  winningColor?: string;
   resultNumber?: number;
   resultSize?: WingoSize;
   resultColors?: WingoColor[];
   createdAt: string;
+  updatedAt?: string;
   settledAt?: string;
 }
 
 export interface DepositOrder {
   id: string;
   orderNo: string;
+  userId: string;
   uid: string;
   numericUid: string;
   nickname: string;
   country: CountryCode;
   currency: CurrencyCode;
   method: PaymentMethod;
+  channel?: string;
   amount: number;
   usdAmount?: number;
   txId: string;
   receiptDataUrl?: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
   creditedAmount?: number;
   adminNote?: string;
   createdAt: string;
@@ -194,6 +379,7 @@ export interface DepositOrder {
 export interface WithdrawalOrder {
   id: string;
   orderNo: string;
+  userId: string;
   uid: string;
   numericUid: string;
   nickname: string;
@@ -204,7 +390,7 @@ export interface WithdrawalOrder {
   usdAmount?: number;
   accountNumber: string;
   accountMeta?: string;
-  status: 'pending' | 'paid' | 'rejected';
+  status: 'PENDING' | 'PAID' | 'REJECTED';
   adminNote?: string;
   createdAt: string;
   updatedAt: string;
@@ -212,25 +398,19 @@ export interface WithdrawalOrder {
 
 export interface WalletTransaction {
   id: string;
+  userId: string;
   uid: string;
   numericUid: string;
   country: CountryCode;
   currency: CurrencyCode;
-  type:
-    | 'deposit'
-    | 'withdraw'
-    | 'withdraw_refund'
-    | 'bet'
-    | 'win'
-    | 'daily_reward'
-    | 'promo_code'
-    | 'vault_in'
-    | 'vault_out'
-    | 'commission'
-    | 'admin_adjust';
+  type: string;
+  direction: 'CREDIT' | 'DEBIT';
   amount: number;
+  balanceBefore: number;
   balanceAfter: number;
   title: string;
+  note?: string;
+  referenceId?: string;
   refId?: string;
   createdAt: string;
 }
@@ -269,16 +449,17 @@ export interface WinningShowcaseItem {
 
 export interface SupportRequest {
   id: string;
+  userId: string;
   uid: string;
   numericUid: string;
   nickname: string;
   country: CountryCode;
-  category: 'deposit_issue' | 'withdraw_issue' | 'wallet_modify' | 'general';
+  category: string;
   subject: string;
   message: string;
   orderNo?: string;
   screenshotDataUrl?: string;
-  status: 'pending' | 'resolved' | 'rejected';
+  status: 'PENDING' | 'RESOLVED' | 'REJECTED';
   adminReply?: string;
   createdAt: string;
   updatedAt: string;
@@ -289,6 +470,7 @@ export interface AuditLog {
   adminUid: string;
   adminEmail: string;
   action: string;
+  targetType?: string;
   targetId: string;
   country: 'ALL' | 'BD' | 'IN';
   details: string;

@@ -8,10 +8,9 @@ import {
 import {
   collection,
   doc,
-  limit,
   onSnapshot,
-  orderBy,
   query,
+  serverTimestamp,
   setDoc,
   updateDoc,
   where,
@@ -27,8 +26,9 @@ import {
   Upload,
   UserCheck,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import { AVATAR_PRESETS, formatCurrency, formatLocalTime, OWNER_EMAIL } from '../lib/constants';
+import { normalizeServiceRequest } from '../lib/androidSync';
 import { getSecondaryLanguageForCountry, getTranslations } from '../lib/i18n';
 import type { LanguageCode, SupportRequest, UserProfile } from '../types/rwin';
 
@@ -68,7 +68,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
   const [copiedUid, setCopiedUid] = useState(false);
 
   // Support ticket state
-  const [supportCategory, setSupportCategory] = useState<SupportRequest['category']>('deposit_issue');
+  const [supportCategory, setSupportCategory] = useState<string>('deposit_issue');
   const [supportSubject, setSupportSubject] = useState('');
   const [supportOrderNo, setSupportOrderNo] = useState('');
   const [supportMessage, setSupportMessage] = useState('');
@@ -86,14 +86,15 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
     const uid = user?.uid || auth.currentUser?.uid;
     if (!auth.currentUser || !uid) return;
     const unsub = onSnapshot(
-      query(
-        collection(db, 'supportRequests'),
-        where('uid', '==', uid),
-        orderBy('createdAt', 'desc'),
-        limit(25)
-      ),
-      (snap) => setMyTickets(snap.docs.map((d) => d.data() as SupportRequest)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'supportRequests')
+      query(collection(db, 'serviceRequests'), where('userId', '==', uid)),
+      (snap) => {
+        setMyTickets(
+          snap.docs
+            .map((d) => normalizeServiceRequest(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        );
+      },
+      (err) => console.warn('serviceRequests listener warning:', err)
     );
     return () => unsub();
   }, [user?.uid]);
@@ -121,11 +122,14 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
       await updateDoc(doc(db, 'users', user.uid), {
         nickname: trimmed,
         avatarUrl: selectedAvatar,
-        updatedAt: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
       });
       setSettingsMsg({ type: 'ok', text: 'Profile updated successfully.' });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+      setSettingsMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to save profile.',
+      });
     } finally {
       setSavingProfile(false);
     }
@@ -197,11 +201,10 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
     setSupportBusy(true);
     setSupportMsg(null);
     try {
-      const now = new Date().toISOString();
       const id = `sup_${user.uid.slice(0, 6)}_${Date.now()}`;
-      const payload: SupportRequest = {
+      await setDoc(doc(db, 'serviceRequests', id), {
         id,
-        uid: user.uid,
+        userId: user.uid,
         numericUid: user.numericUid,
         nickname: user.nickname,
         country: user.country,
@@ -210,18 +213,20 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
         message: supportMessage.trim(),
         ...(supportOrderNo.trim() ? { orderNo: supportOrderNo.trim() } : {}),
         ...(supportScreenshot ? { screenshotDataUrl: supportScreenshot } : {}),
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
-      };
-      await setDoc(doc(db, 'supportRequests', id), payload);
+        status: 'PENDING',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
       setSupportSubject('');
       setSupportOrderNo('');
       setSupportMessage('');
       setSupportScreenshot('');
       setSupportMsg({ type: 'ok', text: 'Support ticket submitted. Our team will review shortly.' });
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'supportRequests');
+      setSupportMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to submit support request.',
+      });
     } finally {
       setSupportBusy(false);
     }
@@ -347,7 +352,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
         </div>
       )}
 
-      {/* Settings Center (Avatar/Logo, Nickname, Numeric UID, Security Information -> Change Login Password, Language — NO Bind Mailbox) */}
+      {/* Settings Center */}
       {section === 'settings' && (
         <div className="space-y-5">
           {settingsMsg && (
@@ -363,7 +368,6 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Profile, Avatar/Logo, Nickname, Numeric UID & Language */}
             <form
               onSubmit={handleSaveProfile}
               className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-5"
@@ -548,7 +552,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">Request Type</label>
               <select
                 value={supportCategory}
-                onChange={(e) => setSupportCategory(e.target.value as SupportRequest['category'])}
+                onChange={(e) => setSupportCategory(e.target.value)}
                 className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm text-slate-900 bg-white focus:border-[#EAB308] focus:outline-none"
               >
                 <option value="deposit_issue">Deposit Issue</option>
@@ -623,9 +627,9 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
                       <span className="text-xs font-bold text-slate-900">{tk.subject}</span>
                       <span
                         className={`text-xs font-bold ${
-                          tk.status === 'resolved'
+                          tk.status === 'RESOLVED'
                             ? 'text-[#16A34A]'
-                            : tk.status === 'rejected'
+                            : tk.status === 'REJECTED'
                               ? 'text-[#DC2626]'
                               : 'text-amber-600'
                         }`}

@@ -1,12 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   collection,
   doc,
-  getDoc,
   onSnapshot,
-  orderBy,
-  query,
+  serverTimestamp,
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
@@ -20,13 +18,11 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from './lib/firebase';
+import { auth, db } from './lib/firebase';
 import {
   AVATAR_PRESETS,
   BRAND_LOGO_URL,
-  DEFAULT_BD_CONFIG,
   DEFAULT_GLOBAL_CONFIG,
-  DEFAULT_IN_CONFIG,
   DEFAULT_SHOWCASE_ITEMS,
   formatCurrency,
   generateNumericUid,
@@ -34,6 +30,15 @@ import {
   normalizeUserProfile,
   OWNER_EMAIL,
 } from './lib/constants';
+import {
+  buildCountryConfigsFromAndroid,
+  DEFAULT_APP_CONFIG,
+  mergeUserWithWallet,
+  normalizeAppConfig,
+  normalizePaymentMethod,
+  normalizeShowcaseEntry,
+  normalizeWalletDoc,
+} from './lib/androidSync';
 import { getSecondaryLanguageForCountry, getTranslations } from './lib/i18n';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthScreen } from './components/AuthScreen';
@@ -45,11 +50,13 @@ import { PromotionScreen } from './components/PromotionScreen';
 import { AccountAndSettings } from './components/AccountAndSettings';
 import { OwnerConsole } from './components/owner/OwnerConsole';
 import type {
+  AppConfigDoc,
   LanguageCode,
-  PlatformCountryConfig,
+  PaymentMethodDoc,
   PlatformGlobalConfig,
   PromotionItem,
   UserProfile,
+  WalletDoc,
   WingoInterval,
   WinningShowcaseItem,
 } from './types/rwin';
@@ -59,14 +66,16 @@ type AppTab = 'home' | 'wingo' | 'wallet' | 'rewards' | 'promo' | 'account';
 function RwinWorkspace() {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [rawProfile, setRawProfile] = useState<UserProfile | null>(null);
+  const [walletDoc, setWalletDoc] = useState<WalletDoc | null>(null);
   const [profileLoading, setProfileLoading] = useState(true);
 
-  const [globalConfig, setGlobalConfig] = useState<PlatformGlobalConfig>(DEFAULT_GLOBAL_CONFIG);
-  const [bdConfig, setBdConfig] = useState<PlatformCountryConfig>(DEFAULT_BD_CONFIG);
-  const [inConfig, setInConfig] = useState<PlatformCountryConfig>(DEFAULT_IN_CONFIG);
+  const [appConfig, setAppConfig] = useState<AppConfigDoc>(DEFAULT_APP_CONFIG);
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodDoc[]>([]);
+  const [gamesConfig, setGamesConfig] = useState<Record<string, Record<string, unknown>>>({});
   const [promotions, setPromotions] = useState<PromotionItem[]>([]);
-  const [showcaseItems, setShowcaseItems] = useState<WinningShowcaseItem[]>(DEFAULT_SHOWCASE_ITEMS);
+  const [winningFeedItems, setWinningFeedItems] = useState<WinningShowcaseItem[]>([]);
+  const [leaderboardItems, setLeaderboardItems] = useState<WinningShowcaseItem[]>([]);
 
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [wingoInterval, setWingoInterval] = useState<WingoInterval>('30s');
@@ -77,7 +86,7 @@ function RwinWorkspace() {
 
   const [language, setLanguage] = useState<LanguageCode>('EN');
 
-  const initialRefCode = React.useMemo(() => {
+  const initialRefCode = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
     return (params.get('ref') || '').trim().toUpperCase();
   }, []);
@@ -87,7 +96,8 @@ function RwinWorkspace() {
       setFirebaseUser(u);
       setAuthReady(true);
       if (!u) {
-        setUserProfile(null);
+        setRawProfile(null);
+        setWalletDoc(null);
         setProfileLoading(false);
         setOwnerMode(false);
       } else {
@@ -97,157 +107,201 @@ function RwinWorkspace() {
     return () => unsub();
   }, []);
 
-  // Subscribe to signed-in user's profile & platform configs
+  // Real-time listeners aligned 1:1 with Android Firestore collections
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
 
-    const userRef = doc(db, 'users', firebaseUser.uid);
+    const uid = firebaseUser.uid;
+    const email = (firebaseUser.email || '').toLowerCase();
+
     const unsubUser = onSnapshot(
-      userRef,
+      doc(db, 'users', uid),
       async (snap) => {
         if (snap.exists()) {
-          const normalized = normalizeUserProfile(
-            firebaseUser.uid,
-            snap.data() as Record<string, unknown>,
-            firebaseUser.email || ''
-          );
-          setUserProfile(normalized);
+          const normalized = normalizeUserProfile(uid, snap.data() as Record<string, unknown>, email);
+          setRawProfile(normalized);
           if (normalized.language) {
             setLanguage(normalized.language);
           }
           setProfileLoading(false);
         } else {
-          // Ensure profile exists if Firebase Auth user signed in before doc creation
           try {
-            const email = (firebaseUser.email || '').toLowerCase();
             const isOwner = email === OWNER_EMAIL.toLowerCase();
-            const now = new Date().toISOString();
             const numericUid = generateNumericUid();
             const ownCode = generateUserInviteCode();
-            const created: UserProfile = {
-              uid: firebaseUser.uid,
+            const nickname = email.split('@')[0].slice(0, 20) || 'Player';
+            await setDoc(doc(db, 'users', uid), {
+              userId: uid,
+              uid,
+              rwinId: numericUid,
               numericUid,
               email,
-              nickname: email.split('@')[0].slice(0, 20) || 'Player',
+              nickname,
               avatarUrl: AVATAR_PRESETS[0].url,
               country: 'BD',
               currency: 'BDT',
               language: 'EN',
               role: isOwner ? 'SUPER_ADMIN' : 'user',
               status: 'active',
+              referralCode: ownCode,
               inviteCode: ownCode,
-              referralChain: [],
-              balance: 0,
-              vaultBalance: 0,
-              turnoverRequired: 0,
-              totalDeposit: 0,
-              totalWithdraw: 0,
-              totalBet: 0,
               vipLevel: 0,
-              dailyCheckInStreak: 0,
-              todayWithdrawCount: 0,
-              savedAccounts: [],
-              createdAt: now,
-              updatedAt: now,
-            };
-            await setDoc(userRef, created);
-            await setDoc(doc(db, 'inviteCodes', ownCode), {
-              code: ownCode,
-              ownerUid: firebaseUser.uid,
-              ownerNumericUid: numericUid,
-              referralChain: [],
-              active: true,
-              createdAt: now,
+              checkInStreak: 0,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            await setDoc(doc(db, 'wallets', uid), {
+              userId: uid,
+              availableBalance: 0,
+              lockedBalance: 0,
+              vaultBalance: 0,
+              totalBalance: 0,
+              totalDeposit: 0,
+              totalWithdrawal: 0,
+              totalProfit: 0,
+              withdrawTurnoverRequired: 0,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
             });
           } catch (err) {
-            console.warn('Profile bootstrap deferred:', err);
+            console.warn('Profile/wallet bootstrap skipped:', err);
+            setRawProfile(
+              normalizeUserProfile(uid, { email, country: 'BD' }, email)
+            );
           }
           setProfileLoading(false);
         }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`)
+      (err) => {
+        console.warn('users snapshot warning:', err);
+        setProfileLoading(false);
+      }
     );
 
-    const unsubGlobal = onSnapshot(
-      doc(db, 'platformConfig', 'global'),
+    const unsubWallet = onSnapshot(
+      doc(db, 'wallets', uid),
       (snap) => {
-        if (snap.exists()) setGlobalConfig({ ...DEFAULT_GLOBAL_CONFIG, ...(snap.data() as PlatformGlobalConfig) });
+        if (snap.exists()) {
+          setWalletDoc(normalizeWalletDoc(uid, snap.data() as Record<string, unknown>));
+        } else {
+          setWalletDoc(null);
+        }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, 'platformConfig/global')
+      (err) => console.warn('wallets snapshot warning:', err)
     );
 
-    const unsubBd = onSnapshot(
-      doc(db, 'platformConfig', 'BD'),
+    const unsubAppConfig = onSnapshot(
+      doc(db, 'settings', 'app_config'),
       (snap) => {
-        if (snap.exists()) setBdConfig({ ...DEFAULT_BD_CONFIG, ...(snap.data() as PlatformCountryConfig) });
+        if (snap.exists()) {
+          setAppConfig(normalizeAppConfig(snap.data() as Record<string, unknown>));
+        }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, 'platformConfig/BD')
+      (err) => console.warn('settings/app_config snapshot warning:', err)
     );
 
-    const unsubIn = onSnapshot(
-      doc(db, 'platformConfig', 'IN'),
+    const unsubPaymentMethods = onSnapshot(
+      collection(db, 'paymentMethods'),
       (snap) => {
-        if (snap.exists()) setInConfig({ ...DEFAULT_IN_CONFIG, ...(snap.data() as PlatformCountryConfig) });
+        setPaymentMethods(
+          snap.docs.map((d) => normalizePaymentMethod(d.id, d.data() as Record<string, unknown>))
+        );
       },
-      (err) => handleFirestoreError(err, OperationType.GET, 'platformConfig/IN')
+      (err) => console.warn('paymentMethods snapshot warning:', err)
+    );
+
+    const unsubGames = onSnapshot(
+      collection(db, 'games'),
+      (snap) => {
+        const map: Record<string, Record<string, unknown>> = {};
+        snap.docs.forEach((d) => {
+          map[d.id] = d.data() as Record<string, unknown>;
+        });
+        setGamesConfig(map);
+      },
+      (err) => console.warn('games snapshot warning:', err)
     );
 
     const unsubPromos = onSnapshot(
-      query(collection(db, 'promotions'), orderBy('createdAt', 'desc')),
-      (snap) => setPromotions(snap.docs.map((d) => d.data() as PromotionItem)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'promotions')
+      collection(db, 'promotions'),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => {
+            const r = d.data() as Record<string, unknown>;
+            return {
+              id: String(r.id || d.id),
+              title: String(r.title || 'Promotion'),
+              subtitle: String(r.subtitle || r.description || ''),
+              country: (r.country === 'BD' || r.country === 'IN' ? r.country : 'ALL') as PromotionItem['country'],
+              active: r.active !== false && r.enabled !== false,
+              createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date().toISOString(),
+            };
+          })
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        setPromotions(list);
+      },
+      (err) => console.warn('promotions snapshot warning:', err)
     );
 
-    const unsubShowcase = onSnapshot(
-      query(collection(db, 'winningShowcase'), orderBy('rank', 'asc')),
+    const unsubWinningFeed = onSnapshot(
+      collection(db, 'winningFeed'),
       (snap) => {
-        if (!snap.empty) {
-          setShowcaseItems(snap.docs.map((d) => d.data() as WinningShowcaseItem));
-        }
+        setWinningFeedItems(
+          snap.docs
+            .map((d) => normalizeShowcaseEntry(d.id, d.data() as Record<string, unknown>, 'winning_info'))
+            .sort((a, b) => a.rank - b.rank)
+        );
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'winningShowcase')
+      (err) => console.warn('winningFeed snapshot warning:', err)
+    );
+
+    const unsubLeaderboard = onSnapshot(
+      collection(db, 'leaderboard'),
+      (snap) => {
+        setLeaderboardItems(
+          snap.docs
+            .map((d) => normalizeShowcaseEntry(d.id, d.data() as Record<string, unknown>, 'earnings_rank'))
+            .sort((a, b) => a.rank - b.rank)
+        );
+      },
+      (err) => console.warn('leaderboard snapshot warning:', err)
     );
 
     return () => {
       unsubUser();
-      unsubGlobal();
-      unsubBd();
-      unsubIn();
+      unsubWallet();
+      unsubAppConfig();
+      unsubPaymentMethods();
+      unsubGames();
       unsubPromos();
-      unsubShowcase();
+      unsubWinningFeed();
+      unsubLeaderboard();
     };
   }, [authReady, firebaseUser]);
 
-  // Seed default Firestore config documents when Owner signs in for the first time
-  useEffect(() => {
-    if (!userProfile) return;
-    const isOwner =
-      userProfile.email.toLowerCase() === OWNER_EMAIL.toLowerCase() ||
-      userProfile.role === 'SUPER_ADMIN';
-    if (!isOwner) return;
+  const userProfile = useMemo(() => {
+    if (!rawProfile) return null;
+    return mergeUserWithWallet(rawProfile, walletDoc);
+  }, [rawProfile, walletDoc]);
 
-    void (async () => {
-      try {
-        const [gSnap, bdSnap, inSnap] = await Promise.all([
-          getDoc(doc(db, 'platformConfig', 'global')),
-          getDoc(doc(db, 'platformConfig', 'BD')),
-          getDoc(doc(db, 'platformConfig', 'IN')),
-        ]);
-        if (!gSnap.exists()) await setDoc(doc(db, 'platformConfig', 'global'), DEFAULT_GLOBAL_CONFIG);
-        if (!bdSnap.exists()) await setDoc(doc(db, 'platformConfig', 'BD'), DEFAULT_BD_CONFIG);
-        if (!inSnap.exists()) await setDoc(doc(db, 'platformConfig', 'IN'), DEFAULT_IN_CONFIG);
+  const { bdConfig, inConfig } = useMemo(
+    () => buildCountryConfigsFromAndroid(appConfig, paymentMethods),
+    [appConfig, paymentMethods]
+  );
 
-        const firstWinSnap = await getDoc(doc(db, 'winningShowcase', DEFAULT_SHOWCASE_ITEMS[0].id));
-        if (!firstWinSnap.exists()) {
-          await Promise.all(
-            DEFAULT_SHOWCASE_ITEMS.map((item) => setDoc(doc(db, 'winningShowcase', item.id), item))
-          );
-        }
-      } catch {
-        // ignore if already initialized
-      }
-    })();
-  }, [userProfile]);
+  const globalConfig: PlatformGlobalConfig = useMemo(
+    () => ({
+      ...DEFAULT_GLOBAL_CONFIG,
+      announcement: appConfig.announcement || DEFAULT_GLOBAL_CONFIG.announcement,
+      updatedAt: appConfig.updatedAt || DEFAULT_GLOBAL_CONFIG.updatedAt,
+    }),
+    [appConfig]
+  );
+
+  const showcaseItems: WinningShowcaseItem[] = useMemo(() => {
+    const merged = [...winningFeedItems, ...leaderboardItems];
+    return merged.length > 0 ? merged : DEFAULT_SHOWCASE_ITEMS;
+  }, [leaderboardItems, winningFeedItems]);
 
   const handleChangeLanguage = async (nextLang: LanguageCode) => {
     setLanguage(nextLang);
@@ -255,10 +309,10 @@ function RwinWorkspace() {
       try {
         await updateDoc(doc(db, 'users', userProfile.uid), {
           language: nextLang,
-          updatedAt: new Date().toISOString(),
+          updatedAt: serverTimestamp(),
         });
       } catch {
-        // ignore
+        // ignore if rules restrict optional field
       }
     }
   };
@@ -293,11 +347,15 @@ function RwinWorkspace() {
     return (
       <OwnerConsole
         adminUser={userProfile}
+        appConfig={appConfig}
+        paymentMethods={paymentMethods}
+        gamesConfig={gamesConfig}
         globalConfig={globalConfig}
         bdConfig={bdConfig}
         inConfig={inConfig}
         promotions={promotions}
-        showcaseItems={showcaseItems}
+        winningFeedItems={winningFeedItems}
+        leaderboardItems={leaderboardItems}
         onExit={() => setOwnerMode(false)}
       />
     );
@@ -305,8 +363,7 @@ function RwinWorkspace() {
 
   const activeCountryConfig = userProfile.country === 'BD' ? bdConfig : inConfig;
   const secondaryLang = getSecondaryLanguageForCountry(userProfile.country);
-  const effectiveLang: LanguageCode =
-    language === 'EN' ? 'EN' : secondaryLang.code;
+  const effectiveLang: LanguageCode = language === 'EN' ? 'EN' : secondaryLang.code;
   const t = getTranslations(effectiveLang);
 
   const navItems: { id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -335,7 +392,7 @@ function RwinWorkspace() {
               className="w-8 h-8 rounded-lg object-cover border border-slate-200"
             />
             <span className="text-lg font-extrabold font-display tracking-tight text-slate-900 whitespace-nowrap">
-              RWIN
+              {appConfig.platformName || 'RWIN'}
             </span>
           </button>
 
@@ -442,6 +499,7 @@ function RwinWorkspace() {
           <WalletCenter
             user={userProfile}
             countryConfig={activeCountryConfig}
+            appConfig={appConfig}
             language={effectiveLang}
             initialMode={walletMode}
           />

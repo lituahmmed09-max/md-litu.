@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
-import { deleteDoc, doc, setDoc, updateDoc } from 'firebase/firestore';
+import React, { useEffect, useMemo, useState } from 'react';
+import { collection, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   Award,
   Check,
+  Clock,
   Copy,
   Gift,
   Headphones,
@@ -11,32 +12,41 @@ import {
   Plus,
   RefreshCw,
   Settings,
-  Sliders,
+  ShieldCheck,
+  Sparkles,
   Trash2,
+  Unlock,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import {
   formatCurrency,
   formatLocalTime,
   generate20CharPromoCode,
-  getColorsForNumber,
-  getSizeForNumber,
-  getUtcPeriodInfo,
-  WINGO_MARKETS,
 } from '../../lib/constants';
+import { buildSafeAppConfigPayload } from '../../lib/androidSync';
+import {
+  colorResultForNumber,
+  colorResultToDots,
+  getWingoPeriodInfo,
+  resolveWingoOutcome,
+  sizeResultForNumber,
+  WINGO_GAMES,
+  type AndroidColorResult,
+  type GameCode,
+} from '../../lib/wingoEngine';
 import type {
+  AdminLogDoc,
+  AppConfigDoc,
   AuditLog,
   BetOrder,
   CountryCode,
-  PlatformCountryConfig,
-  PlatformGlobalConfig,
+  GameResultDoc,
+  LanguageCode,
   PromoCode,
   PromotionItem,
+  RoundOverrideDoc,
   SupportRequest,
   UserProfile,
-  WingoColor,
-  WingoInterval,
-  WingoRound,
   WinningShowcaseItem,
 } from '../../types/rwin';
 
@@ -44,54 +54,67 @@ interface OwnerSubPanelsProps {
   activeTab: 'trades' | 'games' | 'winning' | 'promos' | 'support' | 'settings';
   countryFilter: 'ALL' | CountryCode;
   adminUser: UserProfile;
+  appConfig: AppConfigDoc;
   bets: BetOrder[];
-  rounds: WingoRound[];
+  roundOverrides: RoundOverrideDoc[];
+  gameResults: GameResultDoc[];
   promoCodes: PromoCode[];
   promotions: PromotionItem[];
-  showcaseItems: WinningShowcaseItem[];
+  winningFeedItems: WinningShowcaseItem[];
+  leaderboardItems: WinningShowcaseItem[];
   supportRequests: SupportRequest[];
-  auditLogs: AuditLog[];
-  globalConfig: PlatformGlobalConfig;
-  bdConfig: PlatformCountryConfig;
-  inConfig: PlatformCountryConfig;
-  logAdminAction: (action: string, targetId: string, country: 'ALL' | CountryCode, details: string) => Promise<void>;
+  adminLogs: (AdminLogDoc & AuditLog)[];
+  onSuccess: (msg: string) => void;
+  onError: (err: unknown, context: string) => void;
 }
+
+const COLOR_BADGE_MAP: Record<string, string> = {
+  GREEN: 'bg-[#16A34A] text-white',
+  RED: 'bg-[#DC2626] text-white',
+  VIOLET: 'bg-[#7C3AED] text-white',
+};
 
 export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   activeTab,
   countryFilter,
+  adminUser,
+  appConfig,
   bets,
-  rounds,
+  roundOverrides,
+  gameResults,
   promoCodes,
   promotions,
-  showcaseItems,
+  winningFeedItems,
+  leaderboardItems,
   supportRequests,
-  auditLogs,
-  globalConfig,
-  bdConfig,
-  inConfig,
-  logAdminAction,
+  adminLogs,
+  onSuccess,
+  onError,
 }) => {
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setTickNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
   // --- Live Trades State ---
-  const [tradeInterval, setTradeInterval] = useState<WingoInterval>('30s');
+  const [tradeGameCode, setTradeGameCode] = useState<GameCode>('WINGO_30S');
   const [historyDateFilter, setHistoryDateFilter] = useState('');
 
-  // --- Games & Round Control State ---
-  const [controlInterval, setControlInterval] = useState<WingoInterval>('30s');
-  const currentControlPeriod = getUtcPeriodInfo(controlInterval);
-  const [targetPeriodOffset, setTargetPeriodOffset] = useState<0 | 1 | 2>(0);
+  // --- Round Control State ---
+  const [controlGameCode, setControlGameCode] = useState<GameCode>('WINGO_30S');
+  const [targetPeriodOffset, setTargetPeriodOffset] = useState<0 | 1>(0);
+  const currentControlPeriod = getWingoPeriodInfo(controlGameCode, tickNow);
   const targetPeriodInfo = useMemo(() => {
-    return getUtcPeriodInfo(
-      controlInterval,
-      Date.now() + targetPeriodOffset * currentControlPeriod.durationSec * 1000
+    return getWingoPeriodInfo(
+      controlGameCode,
+      tickNow + targetPeriodOffset * currentControlPeriod.durationSec * 1000
     );
-  }, [controlInterval, currentControlPeriod.durationSec, targetPeriodOffset]);
+  }, [controlGameCode, currentControlPeriod.durationSec, targetPeriodOffset, tickNow]);
 
   const [lockNumber, setLockNumber] = useState<number>(2);
-  const [lockColor, setLockColor] = useState<WingoColor>('RED');
+  const [lockColorResult, setLockColorResult] = useState<AndroidColorResult>('RED');
   const [lockSaving, setLockSaving] = useState(false);
-  const [multForm, setMultForm] = useState(globalConfig.multipliers);
-  const [multSaved, setMultSaved] = useState(false);
 
   // --- Winning & Rank State ---
   const [winCat, setWinCat] = useState<'winning_info' | 'earnings_rank'>('winning_info');
@@ -100,6 +123,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   const [winAmount, setWinAmount] = useState('2500');
   const [winCountry, setWinCountry] = useState<CountryCode>('BD');
   const [winRank, setWinRank] = useState('1');
+  const [winSaving, setWinSaving] = useState(false);
 
   // --- Promos & Gifts State ---
   const [newPromoModalOpen, setNewPromoModalOpen] = useState(false);
@@ -110,10 +134,10 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   const [promoMaxUses, setPromoMaxUses] = useState('100');
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
-  const [bdDailyBase, setBdDailyBase] = useState(String(bdConfig.dailyRewardBase));
-  const [bdDailyInc, setBdDailyInc] = useState(String(bdConfig.dailyRewardStreakIncrement));
-  const [inDailyBase, setInDailyBase] = useState(String(inConfig.dailyRewardBase));
-  const [inDailyInc, setInDailyInc] = useState(String(inConfig.dailyRewardStreakIncrement));
+  const [bdDailyBase, setBdDailyBase] = useState(String(appConfig.dailyRewardBd));
+  const [bdDailyStep, setBdDailyStep] = useState(String(appConfig.dailyRewardStepBd));
+  const [inDailyBase, setInDailyBase] = useState(String(appConfig.dailyRewardIn));
+  const [inDailyStep, setInDailyStep] = useState(String(appConfig.dailyRewardStepIn));
 
   const [promoTitle, setPromoTitle] = useState('');
   const [promoSubtitle, setPromoSubtitle] = useState('');
@@ -123,25 +147,59 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   const [replyMap, setReplyMap] = useState<Record<string, string>>({});
 
   // --- Platform Settings State ---
-  const [bdUsdtDep, setBdUsdtDep] = useState(String(bdConfig.usdtDepositRate));
-  const [bdUsdtWd, setBdUsdtWd] = useState(String(bdConfig.usdtWithdrawRate));
-  const [inUsdtDep, setInUsdtDep] = useState(String(inConfig.usdtDepositRate));
-  const [inUsdtWd, setInUsdtWd] = useState(String(inConfig.usdtWithdrawRate));
-  const [annEn, setAnnEn] = useState(globalConfig.announcement);
-  const [annBn, setAnnBn] = useState(globalConfig.announcementBn);
-  const [annHi, setAnnHi] = useState(globalConfig.announcementHi);
-  const [settingsSaved, setSettingsSaved] = useState(false);
+  const [bdUsdtDep, setBdUsdtDep] = useState(String(appConfig.usdtDepositRate));
+  const [bdUsdtWd, setBdUsdtWd] = useState(String(appConfig.usdtWithdrawRate));
+  const [inUsdtDep, setInUsdtDep] = useState(String(appConfig.usdtInrDepositRate));
+  const [inUsdtWd, setInUsdtWd] = useState(String(appConfig.usdtInrWithdrawRate));
+  const [announcement, setAnnouncement] = useState(appConfig.announcement);
+  const [supportContact, setSupportContact] = useState(appConfig.supportContact);
+  const [defaultLanguage, setDefaultLanguage] = useState<LanguageCode>(appConfig.defaultLanguage);
+  const [realMoneyEnabled, setRealMoneyEnabled] = useState<boolean>(appConfig.realMoneyEnabled);
+  const [demoModeBanner, setDemoModeBanner] = useState(appConfig.demoModeBanner);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+
+  useEffect(() => {
+    setBdDailyBase(String(appConfig.dailyRewardBd));
+    setBdDailyStep(String(appConfig.dailyRewardStepBd));
+    setInDailyBase(String(appConfig.dailyRewardIn));
+    setInDailyStep(String(appConfig.dailyRewardStepIn));
+    setBdUsdtDep(String(appConfig.usdtDepositRate));
+    setBdUsdtWd(String(appConfig.usdtWithdrawRate));
+    setInUsdtDep(String(appConfig.usdtInrDepositRate));
+    setInUsdtWd(String(appConfig.usdtInrWithdrawRate));
+    setAnnouncement(appConfig.announcement);
+    setSupportContact(appConfig.supportContact);
+    setDefaultLanguage(appConfig.defaultLanguage);
+    setRealMoneyEnabled(appConfig.realMoneyEnabled);
+    setDemoModeBanner(appConfig.demoModeBanner);
+  }, [appConfig]);
+
+  const overrideMap = useMemo(() => {
+    const map: Record<string, RoundOverrideDoc> = {};
+    roundOverrides.forEach((o) => {
+      map[o.roundId || o.id] = o;
+    });
+    return map;
+  }, [roundOverrides]);
+
+  const resultMap = useMemo(() => {
+    const map: Record<string, GameResultDoc> = {};
+    gameResults.forEach((r) => {
+      map[r.roundId || r.id] = r;
+    });
+    return map;
+  }, [gameResults]);
 
   const filteredBets = useMemo(() => {
     return bets.filter((b) => countryFilter === 'ALL' || b.country === countryFilter);
   }, [bets, countryFilter]);
 
-  const activeLivePeriod = getUtcPeriodInfo(tradeInterval).periodId;
+  const liveTradePeriod = getWingoPeriodInfo(tradeGameCode, tickNow);
   const livePeriodBets = useMemo(() => {
     return filteredBets.filter(
-      (b) => b.interval === tradeInterval && b.periodId === activeLivePeriod
+      (b) => b.gameCode === tradeGameCode && b.periodId === liveTradePeriod.periodId
     );
-  }, [activeLivePeriod, filteredBets, tradeInterval]);
+  }, [filteredBets, liveTradePeriod.periodId, tradeGameCode]);
 
   const poolStats = useMemo(() => {
     const keys = ['BIG', 'SMALL', 'GREEN', 'RED', 'VIOLET', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
@@ -150,16 +208,24 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
 
     const userSides: Record<string, { big: boolean; small: boolean; nickname: string; numericUid: string }> = {};
     for (const b of livePeriodBets) {
-      if (!map[b.selection]) map[b.selection] = { total: 0, users: new Set(), bets: [] };
-      map[b.selection].total += b.amount;
-      map[b.selection].users.add(b.uid);
-      map[b.selection].bets.push(b);
+      const sel = String(b.selection || '-').toUpperCase();
+      const stake = Number(b.stakeAmount || b.amount || 0);
+      const uKey = String(b.userId || b.uid || b.id);
+      if (!map[sel]) map[sel] = { total: 0, users: new Set(), bets: [] };
+      map[sel].total += stake;
+      map[sel].users.add(uKey);
+      map[sel].bets.push(b);
 
-      if (!userSides[b.uid]) {
-        userSides[b.uid] = { big: false, small: false, nickname: b.nickname, numericUid: b.numericUid };
+      if (!userSides[uKey]) {
+        userSides[uKey] = {
+          big: false,
+          small: false,
+          nickname: String(b.nickname || 'Player'),
+          numericUid: String(b.numericUid || '-'),
+        };
       }
-      if (b.selection === 'BIG') userSides[b.uid].big = true;
-      if (b.selection === 'SMALL') userSides[b.uid].small = true;
+      if (sel === 'BIG') userSides[uKey].big = true;
+      if (sel === 'SMALL') userSides[uKey].small = true;
     }
 
     const dualAlerts = Object.entries(userSides)
@@ -170,8 +236,8 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   }, [livePeriodBets]);
 
   const historicalBets = useMemo(() => {
-    if (!historyDateFilter) return filteredBets.slice(0, 30);
-    return filteredBets.filter((b) => b.createdAt.startsWith(historyDateFilter));
+    if (!historyDateFilter) return filteredBets.slice(0, 50);
+    return filteredBets.filter((b) => String(b.createdAt || '').startsWith(historyDateFilter));
   }, [filteredBets, historyDateFilter]);
 
   const copyVal = async (val: string, key: string) => {
@@ -184,219 +250,354 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
     }
   };
 
+  const addAdminLogToBatch = (
+    batch: ReturnType<typeof writeBatch>,
+    action: string,
+    targetType: string,
+    targetId: string,
+    details: string
+  ) => {
+    const logRef = doc(collection(db, 'adminLogs'));
+    batch.set(logRef, {
+      adminUid: adminUser.uid,
+      adminEmail: adminUser.email,
+      action,
+      targetType,
+      targetId,
+      details,
+      createdAt: serverTimestamp(),
+    });
+  };
+
   // --- Handlers ---
   const handleLockRoundOutcome = async (e: React.FormEvent) => {
     e.preventDefault();
     setLockSaving(true);
     try {
-      const now = new Date().toISOString();
-      const roundData: WingoRound = {
-        id: targetPeriodInfo.roundId,
-        interval: controlInterval,
+      const roundId = targetPeriodInfo.roundId;
+      const sizeResult = sizeResultForNumber(lockNumber);
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'roundOverrides', roundId), {
+        roundId,
+        gameCode: controlGameCode,
         periodId: targetPeriodInfo.periodId,
-        status: 'locked',
-        lockedByOwner: true,
-        number: lockNumber,
-        size: getSizeForNumber(lockNumber),
-        colors: lockColor === 'VIOLET' && lockNumber !== 0 && lockNumber !== 5
-          ? ['VIOLET']
-          : getColorsForNumber(lockNumber),
-        updatedAt: now,
-      };
-      await setDoc(doc(db, 'wingoRounds', targetPeriodInfo.roundId), roundData);
-      await logAdminAction(
+        winningNumber: lockNumber,
+        sizeResult,
+        colorResult: lockColorResult,
+        setByAdminUid: adminUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+      addAdminLogToBatch(
+        batch,
         'LOCK_ROUND_OUTCOME',
-        targetPeriodInfo.roundId,
-        'ALL',
-        `Locked ${controlInterval} ${targetPeriodInfo.periodId} -> #${lockNumber} (${roundData.size})`
+        'roundOverride',
+        roundId,
+        `Locked ${controlGameCode} ${targetPeriodInfo.periodId} -> #${lockNumber} (${sizeResult}, ${lockColorResult})`
       );
+      await batch.commit();
+      onSuccess(`Locked ${targetPeriodInfo.periodId} -> #${lockNumber} (${sizeResult}, ${lockColorResult}).`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'wingoRounds');
+      onError(err, `roundOverrides/${targetPeriodInfo.roundId}`);
     } finally {
       setLockSaving(false);
     }
   };
 
-  const handleSaveMultipliers = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleClearRoundOverride = async (roundId: string) => {
+    setLockSaving(true);
     try {
-      await setDoc(
-        doc(db, 'platformConfig', 'global'),
-        {
-          ...globalConfig,
-          multipliers: multForm,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'roundOverrides', roundId));
+      addAdminLogToBatch(
+        batch,
+        'CLEAR_ROUND_OVERRIDE',
+        'roundOverride',
+        roundId,
+        `Cleared manual override for ${roundId} (reverted to AUTO HASH)`
       );
-      await logAdminAction('UPDATE_MULTIPLIERS', 'global', 'ALL', 'Updated WinGo payout multipliers');
-      setMultSaved(true);
-      window.setTimeout(() => setMultSaved(false), 1800);
+      await batch.commit();
+      onSuccess(`Cleared override for ${roundId}. Outcome reverted to AUTO HASH.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'platformConfig/global');
+      onError(err, `roundOverrides/${roundId}`);
+    } finally {
+      setLockSaving(false);
     }
   };
 
   const handleAddShowcase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!winName.trim()) return;
-    const id = `win_${Date.now()}`;
+    setWinSaving(true);
+    const colName = winCat === 'winning_info' ? 'winningFeed' : 'leaderboard';
+    const docRef = doc(collection(db, colName));
     try {
-      await setDoc(doc(db, 'winningShowcase', id), {
-        id,
-        category: winCat,
+      const batch = writeBatch(db);
+      batch.set(docRef, {
         displayName: winName.trim(),
-        market: winMarket,
-        amount: Number(winAmount) || 0,
+        market: winMarket.trim() || 'WinGo 1Min',
+        amount: Math.max(0, Number(winAmount) || 0),
         country: winCountry,
-        rank: Number(winRank) || 1,
+        rank: Math.max(1, Math.trunc(Number(winRank) || 1)),
         active: true,
-        createdAt: new Date().toISOString(),
+        createdAt: serverTimestamp(),
       });
-      await logAdminAction('ADD_SHOWCASE', id, winCountry, `${winCat}: ${winName} (${winAmount})`);
+      addAdminLogToBatch(
+        batch,
+        'ADD_SHOWCASE',
+        colName,
+        docRef.id,
+        `${colName}: ${winName.trim()} (${winCountry} ${winAmount})`
+      );
+      await batch.commit();
       setWinName('');
+      onSuccess(`Added entry to ${colName}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'winningShowcase');
+      onError(err, colName);
+    } finally {
+      setWinSaving(false);
     }
   };
 
-  const handleCreatePromoCode = async (e: React.FormEvent) => {
+  const handleToggleShowcase = async (colName: 'winningFeed' | 'leaderboard', item: WinningShowcaseItem) => {
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, colName, item.id), {
+        active: !item.active,
+      });
+      addAdminLogToBatch(
+        batch,
+        'TOGGLE_SHOWCASE',
+        colName,
+        item.id,
+        `${item.displayName} active=${!item.active}`
+      );
+      await batch.commit();
+      onSuccess(`${item.displayName} updated.`);
+    } catch (err) {
+      onError(err, `${colName}/${item.id}`);
+    }
+  };
+
+  const handleDeleteShowcase = async (colName: 'winningFeed' | 'leaderboard', item: WinningShowcaseItem) => {
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, colName, item.id));
+      addAdminLogToBatch(batch, 'DELETE_SHOWCASE', colName, item.id, `Deleted ${item.displayName}`);
+      await batch.commit();
+      onSuccess(`Deleted ${item.displayName}.`);
+    } catch (err) {
+      onError(err, `${colName}/${item.id}`);
+    }
+  };
+
+  const handleCreateGiftCode = async (e: React.FormEvent) => {
     e.preventDefault();
     const code = newCodeValue.trim().toUpperCase();
-    if (code.length < 6) return;
+    if (code.length < 6) {
+      onError(new Error('Gift code must be at least 6 characters.'), 'giftCodes');
+      return;
+    }
     try {
-      const payload: PromoCode = {
+      const amtBd = Math.max(0, Number(promoAmtBD) || 0);
+      const amtIn = Math.max(0, Number(promoAmtIN) || 0);
+      const maxUses = Math.max(1, Math.trunc(Number(promoMaxUses) || 1));
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'giftCodes', code), {
         code,
-        amountBD: Number(promoAmtBD) || 0,
-        amountIN: Number(promoAmtIN) || 0,
+        amountBD: amtBd,
+        amountIN: amtIn,
+        rewardAmount: amtBd,
         country: promoCountry,
-        maxUses: Math.max(1, Number(promoMaxUses) || 1),
+        maxUses,
         usedCount: 0,
         active: true,
-        createdAt: new Date().toISOString(),
-      };
-      await setDoc(doc(db, 'promoCodes', code), payload);
-      await logAdminAction('CREATE_GIFT_CODE', code, promoCountry, `BD:${payload.amountBD} IN:${payload.amountIN}`);
+        createdAt: serverTimestamp(),
+      });
+      addAdminLogToBatch(
+        batch,
+        'CREATE_GIFT_CODE',
+        'giftCode',
+        code,
+        `Created ${code} (${promoCountry}) BD:${amtBd} IN:${amtIn} Max:${maxUses}`
+      );
+      await batch.commit();
       await copyVal(code, code);
       setNewPromoModalOpen(false);
       setNewCodeValue(generate20CharPromoCode());
+      onSuccess(`Gift code ${code} created & copied.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'promoCodes');
+      onError(err, `giftCodes/${code}`);
+    }
+  };
+
+  const handleDeleteGiftCode = async (code: string) => {
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'giftCodes', code));
+      addAdminLogToBatch(batch, 'DELETE_GIFT_CODE', 'giftCode', code, `Deleted gift code ${code}`);
+      await batch.commit();
+      onSuccess(`Deleted gift code ${code}.`);
+    } catch (err) {
+      onError(err, `giftCodes/${code}`);
     }
   };
 
   const handleSaveDailyRewardConfig = async (target: CountryCode) => {
-    const base = Math.max(10, Number(target === 'BD' ? bdDailyBase : inDailyBase) || 10);
-    const inc = Math.max(0, Number(target === 'BD' ? bdDailyInc : inDailyInc) || 0);
     try {
-      const baseDoc = target === 'BD' ? bdConfig : inConfig;
-      await setDoc(
-        doc(db, 'platformConfig', target),
-        {
-          ...baseDoc,
-          dailyRewardBase: base,
-          dailyRewardStreakIncrement: inc,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
+      const baseVal = Math.max(10, Number(target === 'BD' ? bdDailyBase : inDailyBase) || 10);
+      const stepVal = Math.max(0, Number(target === 'BD' ? bdDailyStep : inDailyStep) || 0);
+      const patch: Partial<AppConfigDoc> =
+        target === 'BD'
+          ? { dailyRewardBd: baseVal, dailyRewardStepBd: stepVal }
+          : { dailyRewardIn: baseVal, dailyRewardStepIn: stepVal };
+
+      const payload = buildSafeAppConfigPayload(appConfig, patch);
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'settings', 'app_config'), payload);
+      addAdminLogToBatch(
+        batch,
+        'UPDATE_DAILY_REWARD',
+        'settings',
+        'app_config',
+        `${target} daily check-in base=${baseVal}, step=+${stepVal}`
       );
-      await logAdminAction('UPDATE_DAILY_REWARD', target, target, `Base ${base}, Step +${inc}`);
+      await batch.commit();
+      onSuccess(`Saved ${target} daily reward configuration (Base ${baseVal}, Step +${stepVal}).`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `platformConfig/${target}`);
+      onError(err, 'settings/app_config');
     }
   };
 
   const handleCreatePromotion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!promoTitle.trim()) return;
-    const id = `promo_${Date.now()}`;
     try {
-      await setDoc(doc(db, 'promotions', id), {
-        id,
+      const promoRef = doc(collection(db, 'promotions'));
+      const batch = writeBatch(db);
+      batch.set(promoRef, {
         title: promoTitle.trim(),
         subtitle: promoSubtitle.trim() || 'Limited time platform campaign.',
         country: promoBannerCountry,
         active: true,
-        createdAt: new Date().toISOString(),
+        createdAt: serverTimestamp(),
       });
+      addAdminLogToBatch(batch, 'CREATE_PROMOTION', 'promotion', promoRef.id, promoTitle.trim());
+      await batch.commit();
       setPromoTitle('');
       setPromoSubtitle('');
-      await logAdminAction('CREATE_PROMOTION', id, promoBannerCountry, promoTitle.trim());
+      onSuccess('Promotion published.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'promotions');
+      onError(err, 'promotions');
+    }
+  };
+
+  const handleTogglePromotion = async (p: PromotionItem) => {
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'promotions', p.id), { active: !p.active });
+      addAdminLogToBatch(batch, 'TOGGLE_PROMOTION', 'promotion', p.id, `${p.title} active=${!p.active}`);
+      await batch.commit();
+      onSuccess(`Promotion "${p.title}" updated.`);
+    } catch (err) {
+      onError(err, `promotions/${p.id}`);
+    }
+  };
+
+  const handleDeletePromotion = async (p: PromotionItem) => {
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'promotions', p.id));
+      addAdminLogToBatch(batch, 'DELETE_PROMOTION', 'promotion', p.id, `Deleted ${p.title}`);
+      await batch.commit();
+      onSuccess(`Deleted promotion "${p.title}".`);
+    } catch (err) {
+      onError(err, `promotions/${p.id}`);
+    }
+  };
+
+  const handleResolveSupport = async (req: SupportRequest, nextStatus: 'RESOLVED' | 'REJECTED') => {
+    try {
+      const reply = (replyMap[req.id] || '').trim() || (nextStatus === 'RESOLVED' ? 'Resolved by support.' : 'Request declined.');
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'serviceRequests', req.id), {
+        status: nextStatus,
+        adminReply: reply,
+        updatedAt: serverTimestamp(),
+      });
+      addAdminLogToBatch(
+        batch,
+        nextStatus === 'RESOLVED' ? 'RESOLVE_SUPPORT' : 'REJECT_SUPPORT',
+        'serviceRequest',
+        req.id,
+        `${req.subject} -> ${nextStatus}: ${reply}`
+      );
+      await batch.commit();
+      onSuccess(`Ticket ${req.subject} marked ${nextStatus}.`);
+    } catch (err) {
+      onError(err, `serviceRequests/${req.id}`);
     }
   };
 
   const handleSavePlatformSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSettingsSaving(true);
     try {
-      const now = new Date().toISOString();
-      await Promise.all([
-        setDoc(
-          doc(db, 'platformConfig', 'global'),
-          {
-            ...globalConfig,
-            announcement: annEn,
-            announcementBn: annBn,
-            announcementHi: annHi,
-            updatedAt: now,
-          },
-          { merge: true }
-        ),
-        setDoc(
-          doc(db, 'platformConfig', 'BD'),
-          {
-            ...bdConfig,
-            usdtDepositRate: Number(bdUsdtDep) || bdConfig.usdtDepositRate,
-            usdtWithdrawRate: Number(bdUsdtWd) || bdConfig.usdtWithdrawRate,
-            updatedAt: now,
-          },
-          { merge: true }
-        ),
-        setDoc(
-          doc(db, 'platformConfig', 'IN'),
-          {
-            ...inConfig,
-            usdtDepositRate: Number(inUsdtDep) || inConfig.usdtDepositRate,
-            usdtWithdrawRate: Number(inUsdtWd) || inConfig.usdtWithdrawRate,
-            updatedAt: now,
-          },
-          { merge: true }
-        ),
-      ]);
-      await logAdminAction('UPDATE_PLATFORM_SETTINGS', 'global', 'ALL', 'Updated USDT rates & announcements');
-      setSettingsSaved(true);
-      window.setTimeout(() => setSettingsSaved(false), 2000);
+      const payload = buildSafeAppConfigPayload(appConfig, {
+        usdtDepositRate: Math.max(1, Number(bdUsdtDep) || appConfig.usdtDepositRate),
+        usdtWithdrawRate: Math.max(1, Number(bdUsdtWd) || appConfig.usdtWithdrawRate),
+        usdtInrDepositRate: Math.max(1, Number(inUsdtDep) || appConfig.usdtInrDepositRate),
+        usdtInrWithdrawRate: Math.max(1, Number(inUsdtWd) || appConfig.usdtInrWithdrawRate),
+        announcement: announcement.trim(),
+        supportContact: supportContact.trim(),
+        defaultLanguage,
+        realMoneyEnabled,
+        demoModeBanner: demoModeBanner.trim(),
+      });
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'settings', 'app_config'), payload);
+      addAdminLogToBatch(
+        batch,
+        'UPDATE_PLATFORM_SETTINGS',
+        'settings',
+        'app_config',
+        `Updated USDT rates (BD ${bdUsdtDep}/${bdUsdtWd}, IN ${inUsdtDep}/${inUsdtWd}), language=${defaultLanguage}, realMoney=${realMoneyEnabled}`
+      );
+      await batch.commit();
+      onSuccess('Saved platform settings to settings/app_config.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'platformConfig');
+      onError(err, 'settings/app_config');
+    } finally {
+      setSettingsSaving(false);
     }
   };
 
   // --- Render Active Tab ---
   if (activeTab === 'trades') {
+    const activeSpec = WINGO_GAMES.find((g) => g.gameCode === tradeGameCode) || WINGO_GAMES[0];
     return (
       <div className="space-y-5">
         <div className="bg-white rounded-3xl border border-slate-200/80 p-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
             <div>
               <h3 className="text-base font-extrabold text-slate-900">
-                Live Pool Breakdown · Period {activeLivePeriod}
+                Live Pool Breakdown · Period {liveTradePeriod.periodId}
               </h3>
               <p className="text-xs text-slate-500">
-                {livePeriodBets.length} live orders in WinGo {tradeInterval.toUpperCase()}
+                {livePeriodBets.length} live orders in {activeSpec.label} · {liveTradePeriod.remainingSec}s remaining
               </p>
             </div>
-            <div className="flex gap-1.5">
-              {WINGO_MARKETS.map((m) => (
+            <div className="flex gap-1.5 flex-wrap">
+              {WINGO_GAMES.map((g) => (
                 <button
-                  key={m.id}
+                  key={g.gameCode}
                   type="button"
-                  onClick={() => setTradeInterval(m.id)}
+                  onClick={() => setTradeGameCode(g.gameCode)}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold ${
-                    tradeInterval === m.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'
+                    tradeGameCode === g.gameCode ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'
                   }`}
                 >
-                  {m.shortLabel}
+                  {g.shortLabel}
                 </button>
               ))}
             </div>
@@ -410,7 +611,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
               </div>
               {poolStats.dualAlerts.map((a) => (
                 <div key={a.uid} className="text-xs text-red-700 font-mono">
-                  UID {a.numericUid} ({a.nickname}) placed both BIG & SMALL in {activeLivePeriod}
+                  UID {a.numericUid} ({a.nickname}) placed both BIG & SMALL in {liveTradePeriod.periodId}
                 </div>
               ))}
             </div>
@@ -429,9 +630,9 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                 {info.bets.length > 0 && (
                   <div className="mt-2 pt-2 border-t border-slate-200/60 space-y-1 max-h-24 overflow-y-auto">
                     {info.bets.map((b) => (
-                      <div key={b.id} className="text-[10px] font-mono text-slate-600 flex justify-between">
+                      <div key={b.id} className="text-[10px] font-mono text-slate-600 flex justify-between gap-1">
                         <span className="truncate">{b.numericUid} {b.nickname}</span>
-                        <span>{formatCurrency(b.amount, b.country)}</span>
+                        <span className="shrink-0">{formatCurrency(b.stakeAmount || b.amount, b.country)}</span>
                       </div>
                     ))}
                   </div>
@@ -443,7 +644,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
 
         <div className="bg-white rounded-3xl border border-slate-200/80 p-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-            <h3 className="text-base font-extrabold text-slate-900">Historical Trade Analytics</h3>
+            <h3 className="text-base font-extrabold text-slate-900">Historical Trade Feed ({historicalBets.length})</h3>
             <input
               type="date"
               value={historyDateFilter}
@@ -451,19 +652,42 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
               className="h-9 px-3 rounded-xl border border-slate-200 text-xs font-mono text-slate-800"
             />
           </div>
-          <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
-            {historicalBets.map((b) => (
-              <div key={b.id} className="py-2.5 flex items-center justify-between text-xs">
-                <div>
-                  <span className="font-mono font-bold text-slate-900">UID {b.numericUid}</span>{' '}
-                  <span className="text-slate-600">({b.nickname})</span> ·{' '}
-                  <span className="font-bold">{b.interval.toUpperCase()} {b.selection}</span>
-                </div>
-                <div className="font-mono font-bold text-slate-900">
-                  {formatCurrency(b.amount, b.country)} ({b.status})
-                </div>
-              </div>
-            ))}
+          <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+            {historicalBets.length === 0 ? (
+              <p className="text-xs text-slate-400 py-6 text-center">No trade orders recorded yet.</p>
+            ) : (
+              historicalBets.map((b) => {
+                const statusStr = String(b.status || 'PENDING').toUpperCase();
+                const gameLabel = String(b.gameCode || b.interval || 'WINGO_30S').toUpperCase();
+                const selLabel = String(b.selection || '-').toUpperCase();
+                const stake = Number(b.stakeAmount || b.amount || 0);
+                return (
+                  <div key={b.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs">
+                    <div>
+                      <span className="font-mono font-bold text-slate-900">UID {b.numericUid || '-'}</span>{' '}
+                      <span className="text-slate-600">({b.nickname || 'Player'})</span> ·{' '}
+                      <span className="font-bold text-slate-900">{gameLabel}</span> ·{' '}
+                      <span className="font-mono text-slate-600">{b.periodId || '-'}</span> ·{' '}
+                      <span className="font-bold">{b.betType}: {selLabel}</span>
+                    </div>
+                    <div className="flex items-center gap-2 font-mono font-bold">
+                      <span className="text-slate-900">{formatCurrency(stake, b.country)}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] ${
+                          statusStr === 'WON'
+                            ? 'bg-emerald-50 text-[#16A34A]'
+                            : statusStr === 'LOST'
+                              ? 'bg-red-50 text-[#DC2626]'
+                              : 'bg-amber-50 text-amber-700'
+                        }`}
+                      >
+                        {statusStr}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       </div>
@@ -471,69 +695,148 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   }
 
   if (activeTab === 'games') {
-    const existingLock = rounds.find((r) => r.id === targetPeriodInfo.roundId);
+    const targetOverride = overrideMap[targetPeriodInfo.roundId] || null;
+    const targetStored = resultMap[targetPeriodInfo.roundId] || null;
+    const upcomingOutcome = resolveWingoOutcome(
+      controlGameCode,
+      targetPeriodInfo.periodId,
+      targetOverride,
+      targetStored
+    );
+    const isOwnerLocked = upcomingOutcome.source === 'OWNER_LOCKED';
+
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <form
           onSubmit={handleLockRoundOutcome}
-          className="lg:col-span-6 bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-4"
+          className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-4"
         >
-          <div className="flex items-center gap-2.5">
-            <Lock className="w-5 h-5 text-[#CA8A04]" />
-            <div>
-              <h3 className="text-base font-extrabold text-slate-900">Round Outcome Control</h3>
-              <p className="text-xs text-slate-500">Pre-lock exact number, size & color before timer reaches 0</p>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <Lock className="w-5 h-5 text-[#CA8A04]" />
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">WinGo Live Round Control</h3>
+                <p className="text-xs text-slate-500">
+                  Synced with Android SHA-256 engine & `roundOverrides/{'{roundId}'}`
+                </p>
+              </div>
+            </div>
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-slate-100 text-xs font-mono font-bold text-slate-900">
+              <Clock className="w-3.5 h-3.5 text-[#CA8A04]" />
+              <span>{currentControlPeriod.remainingSec}s</span>
             </div>
           </div>
 
-          <div className="flex gap-2">
-            {WINGO_MARKETS.map((m) => (
+          {/* Game Selector */}
+          <div className="grid grid-cols-4 gap-2">
+            {WINGO_GAMES.map((g) => (
               <button
-                key={m.id}
+                key={g.gameCode}
                 type="button"
-                onClick={() => setControlInterval(m.id)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold ${
-                  controlInterval === m.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'
+                onClick={() => setControlGameCode(g.gameCode)}
+                className={`py-2 rounded-xl text-xs font-bold ${
+                  controlGameCode === g.gameCode ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'
                 }`}
               >
-                {m.shortLabel}
+                {g.shortLabel}
               </button>
             ))}
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
-            {([0, 1, 2] as const).map((off) => {
-              const p = getUtcPeriodInfo(
-                controlInterval,
-                Date.now() + off * currentControlPeriod.durationSec * 1000
+          {/* Current / Next Period Selector */}
+          <div className="grid grid-cols-2 gap-2.5">
+            {([0, 1] as const).map((off) => {
+              const p = getWingoPeriodInfo(
+                controlGameCode,
+                tickNow + off * currentControlPeriod.durationSec * 1000
               );
+              const hasOverride = Boolean(overrideMap[p.roundId]);
               return (
                 <button
                   key={off}
                   type="button"
                   onClick={() => setTargetPeriodOffset(off)}
-                  className={`p-2.5 rounded-xl border text-left ${
-                    targetPeriodOffset === off ? 'border-[#D99B00] bg-amber-50' : 'border-slate-200'
+                  className={`p-3 rounded-2xl border text-left transition-colors ${
+                    targetPeriodOffset === off ? 'border-[#D99B00] bg-amber-50' : 'border-slate-200 bg-white'
                   }`}
                 >
-                  <div className="text-[11px] font-bold text-slate-500">
-                    {off === 0 ? 'Current' : off === 1 ? 'Next +1' : 'Next +2'}
+                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
+                    <span>{off === 0 ? 'Current Period' : 'Next Period (+1)'}</span>
+                    {hasOverride && (
+                      <span className="text-[10px] font-extrabold text-amber-700">LOCKED</span>
+                    )}
                   </div>
-                  <div className="text-xs font-mono font-bold text-slate-900 truncate">{p.periodId}</div>
+                  <div className="text-xs font-mono font-extrabold text-slate-900 mt-0.5">{p.periodId}</div>
                 </button>
               );
             })}
           </div>
 
-          {existingLock?.lockedByOwner && (
-            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs font-semibold text-emerald-800">
-              Currently Locked: #{existingLock.number} · {existingLock.size} · {existingLock.colors.join(' + ')}
+          {/* Live Upcoming Outcome Preview Card */}
+          <div
+            className={`rounded-2xl border p-4 space-y-2.5 ${
+              isOwnerLocked ? 'bg-amber-50/70 border-amber-300' : 'bg-slate-50 border-slate-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-700">
+                Live Upcoming Outcome Preview · <span className="font-mono">{upcomingOutcome.periodId}</span>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-extrabold ${
+                  isOwnerLocked
+                    ? 'bg-amber-200/80 text-amber-950'
+                    : 'bg-emerald-100 text-[#16A34A]'
+                }`}
+              >
+                {isOwnerLocked ? <Lock className="w-3 h-3" /> : <Sparkles className="w-3 h-3" />}
+                {isOwnerLocked ? 'OWNER LOCKED' : 'AUTO HASH RESULT'}
+              </span>
             </div>
-          )}
 
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-slate-900 text-[#FACC15] font-mono text-xl font-extrabold flex items-center justify-center">
+                  {upcomingOutcome.winningNumber}
+                </div>
+                <div>
+                  <div className="text-sm font-extrabold text-slate-900">
+                    #{upcomingOutcome.winningNumber} · {upcomingOutcome.sizeResult}
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-1">
+                    {upcomingOutcome.colors.map((c) => (
+                      <span
+                        key={c}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${COLOR_BADGE_MAP[c] || 'bg-slate-700 text-white'}`}
+                      >
+                        {c}
+                      </span>
+                    ))}
+                    <span className="text-[11px] font-mono text-slate-500">
+                      ({upcomingOutcome.colorResult})
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {isOwnerLocked && (
+                <button
+                  type="button"
+                  disabled={lockSaving}
+                  onClick={() => handleClearRoundOverride(targetPeriodInfo.roundId)}
+                  className="px-3 h-9 rounded-xl bg-white border border-red-200 text-red-700 hover:bg-red-50 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Clear Override</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Number Picker */}
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-2">
-              Select Winning Number (0–9) — Auto-sets Big/Small ({getSizeForNumber(lockNumber)})
+              Select Winning Number (0–9) — Size: <span className="font-mono font-bold">{sizeResultForNumber(lockNumber)}</span>
             </label>
             <div className="grid grid-cols-5 gap-2">
               {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
@@ -542,30 +845,33 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                   type="button"
                   onClick={() => {
                     setLockNumber(n);
-                    setLockColor(getColorsForNumber(n)[0]);
+                    setLockColorResult(colorResultForNumber(n));
                   }}
-                  className={`h-10 rounded-xl font-mono font-extrabold text-sm border ${
+                  className={`h-10 rounded-xl font-mono font-extrabold text-sm border transition-colors ${
                     lockNumber === n
                       ? 'bg-slate-900 text-[#FACC15] border-slate-900'
-                      : 'bg-slate-50 text-slate-800 border-slate-200'
+                      : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
                   }`}
                 >
-                  {n} ({getSizeForNumber(n)[0]})
+                  {n} ({sizeResultForNumber(n)[0]})
                 </button>
               ))}
             </div>
           </div>
 
+          {/* Color Result Picker */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Color Override</label>
-            <div className="grid grid-cols-3 gap-2">
-              {(['GREEN', 'VIOLET', 'RED'] as const).map((c) => (
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Color Result</label>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {(['GREEN', 'RED', 'GREEN_VIOLET', 'RED_VIOLET'] as const).map((c) => (
                 <button
                   key={c}
                   type="button"
-                  onClick={() => setLockColor(c)}
-                  className={`h-10 rounded-xl text-xs font-bold border ${
-                    lockColor === c ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-200 text-slate-700'
+                  onClick={() => setLockColorResult(c)}
+                  className={`h-10 rounded-xl text-[11px] font-bold border ${
+                    lockColorResult === c
+                      ? 'border-slate-900 bg-slate-900 text-white'
+                      : 'border-slate-200 text-slate-700 bg-white'
                   }`}
                 >
                   {c}
@@ -577,55 +883,91 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
           <button
             type="submit"
             disabled={lockSaving}
-            className="w-full h-11 rounded-xl font-bold text-xs text-slate-950 shadow-xs"
+            className="w-full h-11 rounded-xl font-bold text-xs text-slate-950 shadow-xs disabled:opacity-60"
             style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
           >
-            {lockSaving ? 'Locking...' : `Lock Outcome for ${targetPeriodInfo.periodId}`}
+            {lockSaving ? 'Saving...' : `Lock / Save Outcome for ${targetPeriodInfo.periodId}`}
           </button>
         </form>
 
-        <form
-          onSubmit={handleSaveMultipliers}
-          className="lg:col-span-6 bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-4"
-        >
-          <div className="flex items-center gap-2.5">
-            <Sliders className="w-5 h-5 text-slate-700" />
-            <h3 className="text-base font-extrabold text-slate-900">Payout Multipliers</h3>
+        {/* Active Overrides & Recent Game Results */}
+        <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-[#16A34A]" />
+            <h3 className="text-base font-extrabold text-slate-900">Active Overrides & Results</h3>
           </div>
-          {multSaved && (
-            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs font-semibold text-emerald-800">
-              Multipliers saved.
+
+          <div className="space-y-2">
+            <div className="text-xs font-bold text-slate-600">
+              Active Round Overrides ({roundOverrides.length})
             </div>
-          )}
-          <div className="grid grid-cols-2 gap-3">
-            {(Object.keys(multForm) as Array<keyof typeof multForm>).map((k) => (
-              <div key={k}>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">{k}</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={multForm[k]}
-                  onChange={(e) => setMultForm({ ...multForm, [k]: Number(e.target.value) })}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm font-mono font-bold text-slate-900"
-                />
+            {roundOverrides.length === 0 ? (
+              <p className="text-xs text-slate-400 py-3 bg-slate-50 rounded-xl text-center">
+                No manual round overrides locked.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-52 overflow-y-auto border border-slate-100 rounded-2xl px-3">
+                {roundOverrides.map((ov) => (
+                  <div key={ov.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                    <div>
+                      <div className="font-mono font-bold text-slate-900">{ov.roundId}</div>
+                      <div className="text-[11px] text-slate-500">
+                        #{ov.winningNumber} · {ov.sizeResult} · {ov.colorResult}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleClearRoundOverride(ov.id)}
+                      className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 hover:bg-red-100 text-[11px] font-bold"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
-          <button
-            type="submit"
-            className="w-full h-11 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800"
-          >
-            Save Multipliers
-          </button>
-        </form>
+
+          <div className="space-y-2 pt-2 border-t border-slate-100">
+            <div className="text-xs font-bold text-slate-600">
+              Recent Settled Game Results ({gameResults.length})
+            </div>
+            <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
+              {gameResults.slice(0, 15).map((r) => (
+                <div key={r.id} className="py-2 flex items-center justify-between text-xs">
+                  <div>
+                    <div className="font-mono font-bold text-slate-900">{r.roundId}</div>
+                    <div className="text-[11px] text-slate-400">{r.source || 'AUTO_HASH'}</div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono font-extrabold text-slate-900">#{r.winningNumber}</span>
+                    <span className="text-[11px] font-bold text-slate-600">{r.sizeResult}</span>
+                    <div className="flex gap-1">
+                      {colorResultToDots(r.colorResult).map((c) => (
+                        <span
+                          key={c}
+                          className={`w-2.5 h-2.5 rounded-full ${
+                            c === 'GREEN' ? 'bg-[#16A34A]' : c === 'RED' ? 'bg-[#DC2626]' : 'bg-[#7C3AED]'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
     );
   }
 
   if (activeTab === 'winning') {
-    const visibleItems = showcaseItems.filter(
-      (i) => countryFilter === 'ALL' || i.country === countryFilter
-    );
+    const combinedItems = [
+      ...winningFeedItems.map((i) => ({ ...i, colName: 'winningFeed' as const })),
+      ...leaderboardItems.map((i) => ({ ...i, colName: 'leaderboard' as const })),
+    ].filter((i) => countryFilter === 'ALL' || i.country === countryFilter);
+
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <form
@@ -641,8 +983,8 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
             onChange={(e) => setWinCat(e.target.value as 'winning_info' | 'earnings_rank')}
             className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
           >
-            <option value="winning_info">Winning Information</option>
-            <option value="earnings_rank">Today&apos;s Earnings Chart</option>
+            <option value="winning_info">Winning Information (`winningFeed`)</option>
+            <option value="earnings_rank">Today&apos;s Earnings Chart (`leaderboard`)</option>
           </select>
           <input
             type="text"
@@ -689,48 +1031,55 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
           </div>
           <button
             type="submit"
-            className="w-full h-10 rounded-xl bg-slate-900 text-white text-xs font-bold"
+            disabled={winSaving}
+            className="w-full h-10 rounded-xl bg-slate-900 text-white text-xs font-bold disabled:opacity-60"
           >
-            Add Entry
+            {winSaving ? 'Saving...' : 'Add Entry'}
           </button>
         </form>
 
         <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 p-5">
-          <h3 className="text-base font-extrabold text-slate-900 mb-3">Curated Entries</h3>
+          <h3 className="text-base font-extrabold text-slate-900 mb-3">
+            Live Winning Feed & Leaderboard ({combinedItems.length})
+          </h3>
           <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto">
-            {visibleItems.map((item) => (
-              <div key={item.id} className="py-3 flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-xs font-bold text-slate-900">
-                    #{item.rank} · {item.displayName} ({item.country})
+            {combinedItems.length === 0 ? (
+              <p className="text-xs text-slate-400 py-8 text-center">No entries added yet.</p>
+            ) : (
+              combinedItems.map((item) => (
+                <div key={`${item.colName}_${item.id}`} className="py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">
+                      #{item.rank} · {item.displayName} ({item.country})
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {item.colName === 'winningFeed' ? 'Winning Feed' : 'Earnings Rank'} · {item.market}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    {item.category === 'winning_info' ? 'Winning Info' : 'Earnings Rank'} · {item.market}
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono font-bold text-[#16A34A]">
+                      {formatCurrency(item.amount, item.country)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleShowcase(item.colName, item)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                        item.active ? 'bg-emerald-50 text-[#16A34A]' : 'bg-slate-100 text-slate-500'
+                      }`}
+                    >
+                      {item.active ? 'Active' : 'Hidden'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteShowcase(item.colName, item)}
+                      className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-mono font-bold text-[#16A34A]">
-                    {formatCurrency(item.amount, item.country)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => updateDoc(doc(db, 'winningShowcase', item.id), { active: !item.active })}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
-                      item.active ? 'bg-emerald-50 text-[#16A34A]' : 'bg-slate-100 text-slate-500'
-                    }`}
-                  >
-                    {item.active ? 'Active' : 'Hidden'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteDoc(doc(db, 'winningShowcase', item.id))}
-                    className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       </div>
@@ -748,7 +1097,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-2">
               <Gift className="w-5 h-5 text-[#7C3AED]" />
-              <h3 className="text-base font-extrabold text-slate-900">Gift / Promo Code Manager</h3>
+              <h3 className="text-base font-extrabold text-slate-900">Gift / Promo Code Manager (`giftCodes`)</h3>
             </div>
             <button
               type="button"
@@ -766,7 +1115,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
 
           <div className="divide-y divide-slate-100">
             {visibleCodes.length === 0 ? (
-              <p className="text-xs text-slate-400 py-6 text-center">No promo codes created yet.</p>
+              <p className="text-xs text-slate-400 py-6 text-center">No gift codes created yet.</p>
             ) : (
               visibleCodes.map((c) => (
                 <div key={c.code} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -787,10 +1136,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={async () => {
-                        await deleteDoc(doc(db, 'promoCodes', c.code));
-                        await logAdminAction('DELETE_GIFT_CODE', c.code, c.country, 'Deleted promo code');
-                      }}
+                      onClick={() => handleDeleteGiftCode(c.code)}
                       className="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold flex items-center gap-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -806,7 +1152,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
         {/* Daily Reward Settings (BD & IN separate) + Promotions */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <div className="bg-white rounded-3xl border border-slate-200/80 p-5 space-y-4">
-            <h3 className="text-base font-extrabold text-slate-900">Daily Reward Settings</h3>
+            <h3 className="text-base font-extrabold text-slate-900">Daily Check-In Reward Settings</h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-2.5">
                 <div className="text-xs font-extrabold text-slate-900">Bangladesh (৳ BDT)</div>
@@ -818,12 +1164,12 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                   onChange={(e) => setBdDailyBase(e.target.value)}
                   className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs font-mono font-bold bg-white"
                 />
-                <label className="block text-[11px] text-slate-600">Streak Increment</label>
+                <label className="block text-[11px] text-slate-600">Streak Step (+ per day)</label>
                 <input
                   type="number"
                   min={0}
-                  value={bdDailyInc}
-                  onChange={(e) => setBdDailyInc(e.target.value)}
+                  value={bdDailyStep}
+                  onChange={(e) => setBdDailyStep(e.target.value)}
                   className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs font-mono font-bold bg-white"
                 />
                 <button
@@ -831,7 +1177,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                   onClick={() => handleSaveDailyRewardConfig('BD')}
                   className="w-full h-9 rounded-lg bg-slate-900 text-white text-xs font-bold"
                 >
-                  Save BD Reward
+                  Save BD Daily Reward
                 </button>
               </div>
 
@@ -845,12 +1191,12 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                   onChange={(e) => setInDailyBase(e.target.value)}
                   className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs font-mono font-bold bg-white"
                 />
-                <label className="block text-[11px] text-slate-600">Streak Increment</label>
+                <label className="block text-[11px] text-slate-600">Streak Step (+ per day)</label>
                 <input
                   type="number"
                   min={0}
-                  value={inDailyInc}
-                  onChange={(e) => setInDailyInc(e.target.value)}
+                  value={inDailyStep}
+                  onChange={(e) => setInDailyStep(e.target.value)}
                   className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs font-mono font-bold bg-white"
                 />
                 <button
@@ -858,7 +1204,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                   onClick={() => handleSaveDailyRewardConfig('IN')}
                   className="w-full h-9 rounded-lg bg-slate-900 text-white text-xs font-bold"
                 >
-                  Save IN Reward
+                  Save IN Daily Reward
                 </button>
               </div>
             </div>
@@ -911,14 +1257,14 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => updateDoc(doc(db, 'promotions', p.id), { active: !p.active })}
+                      onClick={() => handleTogglePromotion(p)}
                       className="px-2 py-1 rounded bg-slate-100 text-[11px] font-bold"
                     >
                       {p.active ? 'Active' : 'Paused'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => deleteDoc(doc(db, 'promotions', p.id))}
+                      onClick={() => handleDeletePromotion(p)}
                       className="p-1 text-red-600"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -930,11 +1276,11 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
           </div>
         </div>
 
-        {/* New Gift Code Dialog (Auto-generates 20-char alphanumeric code) */}
+        {/* New Gift Code Dialog */}
         {newPromoModalOpen && (
           <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
             <form
-              onSubmit={handleCreatePromoCode}
+              onSubmit={handleCreateGiftCode}
               className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-6 space-y-4 shadow-xl"
             >
               <div className="flex items-center justify-between">
@@ -1047,7 +1393,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
       <div className="bg-white rounded-3xl border border-slate-200/80 p-5">
         <div className="flex items-center gap-2 mb-4">
           <Headphones className="w-5 h-5 text-slate-700" />
-          <h3 className="text-base font-extrabold text-slate-900">Customer Service Queue</h3>
+          <h3 className="text-base font-extrabold text-slate-900">Customer Service Queue (`serviceRequests`)</h3>
         </div>
         <div className="divide-y divide-slate-100">
           {visibleTickets.length === 0 ? (
@@ -1066,14 +1412,14 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                   </div>
                   <span
                     className={`text-xs font-extrabold ${
-                      req.status === 'resolved'
+                      req.status === 'RESOLVED'
                         ? 'text-[#16A34A]'
-                        : req.status === 'rejected'
+                        : req.status === 'REJECTED'
                           ? 'text-[#DC2626]'
                           : 'text-amber-600'
                     }`}
                   >
-                    {req.status.toUpperCase()}
+                    {req.status}
                   </span>
                 </div>
                 <p className="text-xs text-slate-700 bg-slate-50 p-3 rounded-xl">{req.message}</p>
@@ -1084,7 +1430,10 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                     className="max-h-40 rounded-xl border border-slate-200"
                   />
                 )}
-                {req.status === 'pending' && (
+                {req.adminReply && req.status !== 'PENDING' && (
+                  <div className="text-xs text-slate-600 font-semibold">Reply: {req.adminReply}</div>
+                )}
+                {req.status === 'PENDING' && (
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
                       type="text"
@@ -1095,28 +1444,14 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={async () => {
-                        await updateDoc(doc(db, 'supportRequests', req.id), {
-                          status: 'resolved',
-                          adminReply: replyMap[req.id] || 'Resolved by support.',
-                          updatedAt: new Date().toISOString(),
-                        });
-                        await logAdminAction('RESOLVE_SUPPORT', req.id, req.country, req.subject);
-                      }}
+                      onClick={() => handleResolveSupport(req, 'RESOLVED')}
                       className="px-4 h-9 rounded-xl bg-[#16A34A] text-white text-xs font-bold"
                     >
                       Approve / Resolve
                     </button>
                     <button
                       type="button"
-                      onClick={async () => {
-                        await updateDoc(doc(db, 'supportRequests', req.id), {
-                          status: 'rejected',
-                          adminReply: replyMap[req.id] || 'Request declined.',
-                          updatedAt: new Date().toISOString(),
-                        });
-                        await logAdminAction('REJECT_SUPPORT', req.id, req.country, req.subject);
-                      }}
+                      onClick={() => handleResolveSupport(req, 'REJECTED')}
                       className="px-4 h-9 rounded-xl bg-red-600 text-white text-xs font-bold"
                     >
                       Reject
@@ -1131,7 +1466,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
     );
   }
 
-  // Platform Settings & Security Audit Logs
+  // Platform Settings & Admin Logs
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       <form
@@ -1140,17 +1475,14 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
       >
         <div className="flex items-center gap-2">
           <Settings className="w-5 h-5 text-slate-700" />
-          <h3 className="text-base font-extrabold text-slate-900">Platform Rates & Announcements</h3>
+          <h3 className="text-base font-extrabold text-slate-900">
+            Platform Settings (`settings/app_config`)
+          </h3>
         </div>
-        {settingsSaved && (
-          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs font-semibold text-emerald-800">
-            Platform settings updated.
-          </div>
-        )}
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="block text-xs font-semibold text-slate-600 mb-1">BD USDT Deposit (৳)</label>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">BD USDT Deposit Rate (৳/$1)</label>
             <input
               type="number"
               step="0.01"
@@ -1160,7 +1492,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-600 mb-1">BD USDT Withdraw (৳)</label>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">BD USDT Withdraw Rate (৳/$1)</label>
             <input
               type="number"
               step="0.01"
@@ -1170,7 +1502,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-600 mb-1">IN USDT Deposit (₹)</label>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">IN USDT Deposit Rate (₹/$1)</label>
             <input
               type="number"
               step="0.01"
@@ -1180,7 +1512,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold text-slate-600 mb-1">IN USDT Withdraw (₹)</label>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">IN USDT Withdraw Rate (₹/$1)</label>
             <input
               type="number"
               step="0.01"
@@ -1191,59 +1523,95 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
           </div>
         </div>
 
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">Default Language</label>
+            <select
+              value={defaultLanguage}
+              onChange={(e) => setDefaultLanguage(e.target.value as LanguageCode)}
+              className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
+            >
+              <option value="EN">EN</option>
+              <option value="BN">BN</option>
+              <option value="HI">HI</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">Support Contact</label>
+            <input
+              type="text"
+              value={supportContact}
+              onChange={(e) => setSupportContact(e.target.value)}
+              placeholder="@rwin_support or email"
+              className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+            />
+          </div>
+        </div>
+
         <div>
-          <label className="block text-xs font-semibold text-slate-600 mb-1">Announcement (EN)</label>
-          <input
-            type="text"
-            value={annEn}
-            onChange={(e) => setAnnEn(e.target.value)}
-            className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+          <label className="block text-xs font-semibold text-slate-600 mb-1">Platform Announcement</label>
+          <textarea
+            rows={2}
+            value={announcement}
+            onChange={(e) => setAnnouncement(e.target.value)}
+            className="w-full p-3 rounded-xl border border-slate-200 text-xs"
           />
         </div>
-        <div>
-          <label className="block text-xs font-semibold text-slate-600 mb-1">Announcement (BN বাংলা)</label>
+
+        <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200">
+          <span className="text-xs font-bold text-slate-800">Real Money Trading Enabled</span>
           <input
-            type="text"
-            value={annBn}
-            onChange={(e) => setAnnBn(e.target.value)}
-            className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+            type="checkbox"
+            checked={realMoneyEnabled}
+            onChange={(e) => setRealMoneyEnabled(e.target.checked)}
+            className="w-4 h-4 accent-slate-900"
           />
         </div>
+
         <div>
-          <label className="block text-xs font-semibold text-slate-600 mb-1">Announcement (HI हिन्दी)</label>
+          <label className="block text-xs font-semibold text-slate-600 mb-1">Demo Mode Banner (optional)</label>
           <input
             type="text"
-            value={annHi}
-            onChange={(e) => setAnnHi(e.target.value)}
+            value={demoModeBanner}
+            onChange={(e) => setDemoModeBanner(e.target.value)}
             className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
           />
         </div>
 
         <button
           type="submit"
-          className="w-full h-11 rounded-xl bg-slate-900 text-white text-xs font-bold"
+          disabled={settingsSaving}
+          className="w-full h-11 rounded-xl bg-slate-900 text-white text-xs font-bold disabled:opacity-60"
         >
-          Save Platform Settings
+          {settingsSaving ? 'Saving...' : 'Save Platform Settings'}
         </button>
       </form>
 
       <div className="lg:col-span-6 bg-white rounded-3xl border border-slate-200/80 p-5">
-        <h3 className="text-base font-extrabold text-slate-900 mb-3">Security Audit Logs (Immutable)</h3>
-        <div className="divide-y divide-slate-100 max-h-[480px] overflow-y-auto">
-          {auditLogs
-            .filter((l) => countryFilter === 'ALL' || l.country === 'ALL' || l.country === countryFilter)
-            .map((log) => (
-              <div key={log.id} className="py-2.5 text-xs">
-                <div className="flex justify-between font-bold text-slate-900">
-                  <span>{log.action}</span>
-                  <span className="font-mono text-slate-500">{log.country}</span>
+        <h3 className="text-base font-extrabold text-slate-900 mb-3">
+          Admin Audit Logs (`adminLogs`)
+        </h3>
+        <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
+          {adminLogs.length === 0 ? (
+            <p className="text-xs text-slate-400 py-8 text-center">No admin logs recorded yet.</p>
+          ) : (
+            adminLogs
+              .filter((l) => countryFilter === 'ALL' || l.country === 'ALL' || l.country === countryFilter)
+              .map((log) => (
+                <div key={log.id} className="py-2.5 text-xs">
+                  <div className="flex justify-between gap-2 font-bold text-slate-900">
+                    <span>{log.action}</span>
+                    <span className="font-mono text-slate-500 text-[11px] truncate max-w-[160px]">
+                      {log.targetType ? `${log.targetType}: ` : ''}{log.targetId}
+                    </span>
+                  </div>
+                  <div className="text-slate-600 mt-0.5">{log.details}</div>
+                  <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                    {formatLocalTime(log.createdAt, countryFilter === 'IN' ? 'IN' : 'BD')} · {log.adminEmail}
+                  </div>
                 </div>
-                <div className="text-slate-600 mt-0.5">{log.details}</div>
-                <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                  {formatLocalTime(log.createdAt, countryFilter === 'IN' ? 'IN' : 'BD')} · {log.adminEmail}
-                </div>
-              </div>
-            ))}
+              ))
+          )}
         </div>
       </div>
     </div>

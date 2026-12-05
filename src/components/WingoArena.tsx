@@ -1,32 +1,37 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   doc,
-  limit,
   onSnapshot,
-  orderBy,
   query,
   runTransaction,
+  serverTimestamp,
   where,
 } from 'firebase/firestore';
 import { ChevronLeft, ChevronRight, Clock, Lock, Trophy, X } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
+import { formatCurrency, formatLocalTime, normalizeUserProfile, round2, VIP_TIERS } from '../lib/constants';
 import {
-  deterministicNumberForPeriod,
-  formatCurrency,
-  formatLocalTime,
-  getColorsForNumber,
-  getSizeForNumber,
-  getUtcPeriodInfo,
-  normalizeUserProfile,
-  VIP_TIERS,
-  WINGO_MARKETS,
-} from '../lib/constants';
+  normalizeBet,
+  normalizeGameResult,
+  normalizeRoundOverride,
+  normalizeWalletDoc,
+} from '../lib/androidSync';
+import {
+  colorResultToDots,
+  getGameSpecByInterval,
+  getRecentClosedPeriods,
+  getWingoPeriodInfo,
+  resolveWingoOutcome,
+  WINGO_GAMES,
+} from '../lib/wingoEngine';
 import { getTranslations } from '../lib/i18n';
 import type {
   BetOrder,
+  GameResultDoc,
   LanguageCode,
   PlatformGlobalConfig,
+  RoundOverrideDoc,
   UserProfile,
   WingoColor,
   WingoInterval,
@@ -53,7 +58,8 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 }) => {
   const t = getTranslations(language);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [rounds, setRounds] = useState<WingoRound[]>([]);
+  const [overridesMap, setOverridesMap] = useState<Record<string, RoundOverrideDoc>>({});
+  const [resultsMap, setResultsMap] = useState<Record<string, GameResultDoc>>({});
   const [myBets, setMyBets] = useState<BetOrder[]>([]);
   const [historyTab, setHistoryTab] = useState<'game' | 'chart' | 'my'>('game');
   const [myHistoryPage, setMyHistoryPage] = useState(1);
@@ -67,7 +73,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   const [placingBet, setPlacingBet] = useState(false);
   const [tradeFeedback, setTradeFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
 
-  // Result popup state (shown 1-2s after round timer completes)
+  // Result popup state
   const [resultPopup, setResultPopup] = useState<{
     periodId: string;
     number: number;
@@ -78,264 +84,247 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     totalStake: number;
   } | null>(null);
 
-  const resolvingRoundsRef = useRef<Set<string>>(new Set());
   const settlingBetsRef = useRef<Set<string>>(new Set());
-  const lastFinishedPeriodRef = useRef<string | null>(null);
   const popupTimerRef = useRef<number | null>(null);
 
-  // High-precision 250ms clock tick for smooth synchronized countdown
+  // High-precision 250ms clock tick for synchronized UTC countdown
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 250);
     return () => window.clearInterval(id);
   }, []);
 
-  const periodInfo = useMemo(() => getUtcPeriodInfo(activeInterval, nowMs), [activeInterval, nowMs]);
+  const periodInfo = useMemo(() => getWingoPeriodInfo(activeInterval, nowMs), [activeInterval, nowMs]);
   const isBettingLocked = periodInfo.remainingSec <= 5;
   const isRevealWindow = periodInfo.remainingSec <= 3;
 
-  // Listen to WinGo rounds for active interval
+  // Real-time listeners: roundOverrides, gameResults, and user's own bets
   useEffect(() => {
     if (!auth.currentUser) return;
-    const q = query(
-      collection(db, 'wingoRounds'),
-      where('interval', '==', activeInterval),
-      orderBy('periodId', 'desc'),
-      limit(60)
-    );
-    const unsub = onSnapshot(
-      q,
+    const unsubOverrides = onSnapshot(
+      collection(db, 'roundOverrides'),
       (snap) => {
-        const list: WingoRound[] = snap.docs.map((d) => d.data() as WingoRound);
-        setRounds(list);
+        const next: Record<string, RoundOverrideDoc> = {};
+        snap.docs.forEach((d) => {
+          const item = normalizeRoundOverride(d.id, d.data() as Record<string, unknown>);
+          next[item.roundId] = item;
+        });
+        setOverridesMap(next);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'wingoRounds')
+      (err) => console.warn('roundOverrides listener warning:', err)
     );
-    return () => unsub();
-  }, [activeInterval]);
 
-  // Listen to user's own bets
+    const unsubResults = onSnapshot(
+      collection(db, 'gameResults'),
+      (snap) => {
+        const next: Record<string, GameResultDoc> = {};
+        snap.docs.forEach((d) => {
+          const item = normalizeGameResult(d.id, d.data() as Record<string, unknown>);
+          next[item.roundId] = item;
+        });
+        setResultsMap(next);
+      },
+      (err) => console.warn('gameResults listener warning:', err)
+    );
+
+    return () => {
+      unsubOverrides();
+      unsubResults();
+    };
+  }, []);
+
   useEffect(() => {
     const uid = user?.uid || auth.currentUser?.uid;
     if (!auth.currentUser || !uid) return;
-    const q = query(
-      collection(db, 'bets'),
-      where('uid', '==', uid),
-      orderBy('createdAt', 'desc'),
-      limit(100)
-    );
+    const q = query(collection(db, 'bets'), where('userId', '==', uid));
     const unsub = onSnapshot(
       q,
       (snap) => {
-        const list: BetOrder[] = snap.docs.map((d) => d.data() as BetOrder);
+        const list = snap.docs
+          .map((d) => normalizeBet(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         setMyBets(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'bets')
+      (err) => console.warn('bets listener warning:', err)
     );
     return () => unsub();
   }, [user?.uid]);
 
-  const roundsById = useMemo(() => {
-    const map: Record<string, WingoRound> = {};
-    for (const r of rounds) {
-      map[r.id] = r;
-    }
-    return map;
-  }, [rounds]);
+  // Deterministic 60 closed periods merged with real-time gameResults + roundOverrides
+  const gameHistoryRows: WingoRound[] = useMemo(() => {
+    const closedPeriods = getRecentClosedPeriods(activeInterval, 60, nowMs);
+    return closedPeriods.map((p) => {
+      const resolved = resolveWingoOutcome(
+        p.gameCode,
+        p.periodId,
+        overridesMap[p.roundId],
+        resultsMap[p.roundId]
+      );
+      return {
+        id: resolved.roundId,
+        gameCode: resolved.gameCode,
+        interval: resolved.interval,
+        periodId: resolved.periodId,
+        status: 'settled',
+        lockedByOwner: resolved.source === 'OWNER_LOCKED',
+        number: resolved.winningNumber,
+        size: resolved.sizeResult,
+        colors: resolved.colors,
+        colorResult: resolved.colorResult,
+        source: resolved.source,
+        proofHash: resolved.proofHash,
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+    });
+  }, [activeInterval, nowMs, overridesMap, resultsMap]);
 
-  // Resolve current round into Firestore at <= 3s (preserving any Owner pre-locked result!)
-  const ensureRoundResolved = useCallback(
-    async (interval: WingoInterval, periodId: string, markSettled: boolean) => {
-      const roundId = `${interval}_${periodId}`;
-      const key = `${roundId}_${markSettled ? 's' : 'p'}`;
-      if (resolvingRoundsRef.current.has(key)) return;
-      resolvingRoundsRef.current.add(key);
+  // Active period preview when <= 3 seconds remaining
+  const activePreviewRound: WingoRound = useMemo(() => {
+    const resolved = resolveWingoOutcome(
+      periodInfo.gameCode,
+      periodInfo.periodId,
+      overridesMap[periodInfo.roundId],
+      resultsMap[periodInfo.roundId]
+    );
+    return {
+      id: resolved.roundId,
+      gameCode: resolved.gameCode,
+      interval: resolved.interval,
+      periodId: resolved.periodId,
+      status: isRevealWindow ? 'locked' : 'open',
+      lockedByOwner: resolved.source === 'OWNER_LOCKED',
+      number: resolved.winningNumber,
+      size: resolved.sizeResult,
+      colors: resolved.colors,
+      colorResult: resolved.colorResult,
+      source: resolved.source,
+      proofHash: resolved.proofHash,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+  }, [isRevealWindow, nowMs, overridesMap, periodInfo.gameCode, periodInfo.periodId, periodInfo.roundId, resultsMap]);
 
-      try {
-        const roundRef = doc(db, 'wingoRounds', roundId);
-        await runTransaction(db, async (tx) => {
-          const snap = await tx.get(roundRef);
-          const now = new Date().toISOString();
-
-          if (snap.exists()) {
-            const existing = snap.data() as WingoRound;
-            // NEVER overwrite an owner-locked outcome's number/size/colors
-            if (markSettled && existing.status !== 'settled') {
-              tx.update(roundRef, {
-                status: 'settled',
-                settledAt: now,
-                updatedAt: now,
-              });
-            }
-            return;
-          }
-
-          const num = deterministicNumberForPeriod(periodId, interval);
-          const newRound: WingoRound = {
-            id: roundId,
-            interval,
-            periodId,
-            status: markSettled ? 'settled' : 'locked',
-            lockedByOwner: false,
-            number: num,
-            size: getSizeForNumber(num),
-            colors: getColorsForNumber(num),
-            ...(markSettled ? { settledAt: now } : {}),
-            updatedAt: now,
-          };
-          tx.set(roundRef, newRound);
-        });
-      } catch (err) {
-        console.warn('Round resolution skipped/retried:', err);
-        resolvingRoundsRef.current.delete(key);
-      }
-    },
-    []
-  );
-
-  // Trigger resolution at <= 3s and settle previous period right when timer rolls over
+  // Settle any pending bets once their period ends
   useEffect(() => {
-    const currentId = periodInfo.periodId;
-    if (isRevealWindow) {
-      void ensureRoundResolved(activeInterval, currentId, periodInfo.remainingSec <= 1);
-    }
-
-    // Detect transition to a new period -> ensure previous period is marked settled
-    const prevInfo = getUtcPeriodInfo(activeInterval, nowMs - periodInfo.durationSec * 1000);
-    if (lastFinishedPeriodRef.current !== prevInfo.periodId) {
-      const prevRoundId = `${activeInterval}_${prevInfo.periodId}`;
-      const prevRound = roundsById[prevRoundId];
-      if (!prevRound || prevRound.status !== 'settled') {
-        void ensureRoundResolved(activeInterval, prevInfo.periodId, true);
-      }
-      lastFinishedPeriodRef.current = prevInfo.periodId;
-    }
-  }, [activeInterval, ensureRoundResolved, isRevealWindow, nowMs, periodInfo, roundsById]);
-
-  // Settle any pending bets once their round is settled (or past its end time)
-  useEffect(() => {
-    const pendingBets = myBets.filter((b) => b.status === 'pending');
+    const pendingBets = myBets.filter((b) => b.status === 'PENDING');
     if (pendingBets.length === 0) return;
 
-    const currentRoundInfoByInterval: Record<WingoInterval, string> = {
-      '30s': getUtcPeriodInfo('30s', nowMs).periodId,
-      '1m': getUtcPeriodInfo('1m', nowMs).periodId,
-      '3m': getUtcPeriodInfo('3m', nowMs).periodId,
-      '5m': getUtcPeriodInfo('5m', nowMs).periodId,
+    const currentPeriodByInterval: Record<WingoInterval, string> = {
+      '30s': getWingoPeriodInfo('30s', nowMs).periodId,
+      '1m': getWingoPeriodInfo('1m', nowMs).periodId,
+      '3m': getWingoPeriodInfo('3m', nowMs).periodId,
+      '5m': getWingoPeriodInfo('5m', nowMs).periodId,
     };
 
     for (const bet of pendingBets) {
-      const activePeriodForBet = currentRoundInfoByInterval[bet.interval];
-      const roundDoc = roundsById[bet.roundId];
-
-      // Only settle once the round is past or settled in Firestore
-      const isRoundEnded = bet.periodId < activePeriodForBet;
-      const isSettledDoc = roundDoc && roundDoc.status === 'settled';
-      if (!isRoundEnded && !isSettledDoc) continue;
+      const currentPeriod = currentPeriodByInterval[bet.interval];
+      if (!bet.periodId || bet.periodId >= currentPeriod) continue;
       if (settlingBetsRef.current.has(bet.id)) continue;
 
       settlingBetsRef.current.add(bet.id);
 
       void (async () => {
         try {
-          const roundRef = doc(db, 'wingoRounds', bet.roundId);
-          const betRef = doc(db, 'bets', bet.id);
-          const userRef = doc(db, 'users', user.uid);
+          const outcome = resolveWingoOutcome(
+            bet.gameCode,
+            bet.periodId,
+            overridesMap[bet.roundId],
+            resultsMap[bet.roundId]
+          );
+
+          const m = globalConfig.multipliers;
+          let winMultiplier = 0;
+          const bType = bet.betType.toUpperCase();
+          if (bType === 'NUMBER') {
+            if (Number(bet.selection) === outcome.winningNumber) {
+              winMultiplier = m.number;
+            }
+          } else if (bType === 'SIZE' || bType === 'BIG_SMALL') {
+            if (bet.selection === outcome.sizeResult) {
+              winMultiplier = bet.selection === 'BIG' ? m.big : m.small;
+            }
+          } else if (bType === 'COLOR') {
+            if (bet.selection === 'VIOLET' && outcome.colors.includes('VIOLET')) {
+              winMultiplier = m.violet;
+            } else if (bet.selection === 'GREEN' && outcome.colors.includes('GREEN')) {
+              winMultiplier = outcome.colors.includes('VIOLET') ? m.greenViolet : m.green;
+            } else if (bet.selection === 'RED' && outcome.colors.includes('RED')) {
+              winMultiplier = outcome.colors.includes('VIOLET') ? m.redViolet : m.red;
+            }
+          }
+
+          const contractAmt = round2(bet.contractAmount || bet.stakeAmount * 0.98);
+          const grossPayout = round2(contractAmt * winMultiplier);
+          const netProfit = round2(grossPayout - bet.stakeAmount);
+          const status = grossPayout > 0 ? 'WON' : 'LOST';
 
           const settledOutcome = await runTransaction(db, async (tx) => {
-            const bSnap = await tx.get(betRef);
+            const betRef = doc(db, 'bets', bet.id);
+            const walletRef = doc(db, 'wallets', user.uid);
+            const [bSnap, wSnap] = await Promise.all([tx.get(betRef), tx.get(walletRef)]);
             if (!bSnap.exists()) return null;
-            const bData = bSnap.data() as BetOrder;
-            if (bData.status !== 'pending') return null;
+            const currentBet = bSnap.data() as Record<string, unknown>;
+            if (String(currentBet.status || 'PENDING').toUpperCase() !== 'PENDING') return null;
 
-            const rSnap = await tx.get(roundRef);
-            const uSnap = await tx.get(userRef);
-            if (!uSnap.exists()) return null;
-            const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
-
-            const now = new Date().toISOString();
-            let finalRound: WingoRound;
-
-            if (rSnap.exists()) {
-              finalRound = rSnap.data() as WingoRound;
-              if (finalRound.status !== 'settled') {
-                tx.update(roundRef, { status: 'settled', settledAt: now, updatedAt: now });
-                finalRound = { ...finalRound, status: 'settled', settledAt: now };
-              }
-            } else {
-              const num = deterministicNumberForPeriod(bData.periodId, bData.interval);
-              finalRound = {
-                id: bData.roundId,
-                interval: bData.interval,
-                periodId: bData.periodId,
-                status: 'settled',
-                lockedByOwner: false,
-                number: num,
-                size: getSizeForNumber(num),
-                colors: getColorsForNumber(num),
-                settledAt: now,
-                updatedAt: now,
-              };
-              tx.set(roundRef, finalRound);
-            }
-
-            // Compute payout based on globalConfig.multipliers
-            const m = globalConfig.multipliers;
-            let winMultiplier = 0;
-            if (bData.betType === 'NUMBER') {
-              if (Number(bData.selection) === finalRound.number) {
-                winMultiplier = m.number;
-              }
-            } else if (bData.betType === 'SIZE') {
-              if (bData.selection === finalRound.size) {
-                winMultiplier = bData.selection === 'BIG' ? m.big : m.small;
-              }
-            } else if (bData.betType === 'COLOR') {
-              if (bData.selection === 'VIOLET' && finalRound.colors.includes('VIOLET')) {
-                winMultiplier = m.violet;
-              } else if (bData.selection === 'GREEN' && finalRound.colors.includes('GREEN')) {
-                winMultiplier = finalRound.colors.includes('VIOLET') ? m.greenViolet : m.green;
-              } else if (bData.selection === 'RED' && finalRound.colors.includes('RED')) {
-                winMultiplier = finalRound.colors.includes('VIOLET') ? m.redViolet : m.red;
-              }
-            }
-
-            const payout = Number((bData.contractAmount * winMultiplier).toFixed(2));
-            const status = payout > 0 ? 'won' : 'lost';
+            const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
 
             tx.update(betRef, {
               status,
-              payout,
-              resultNumber: finalRound.number,
-              resultSize: finalRound.size,
-              resultColors: finalRound.colors,
-              settledAt: now,
+              settled: true,
+              grossPayout,
+              netProfit,
+              winningNumber: outcome.winningNumber,
+              winningSize: outcome.sizeResult,
+              winningColor: outcome.colorResult,
+              updatedAt: serverTimestamp(),
             });
 
-            if (payout > 0) {
-              const nextBal = Number((uData.balance + payout).toFixed(2));
-              tx.update(userRef, { balance: nextBal, updatedAt: now });
-              const winTxId = `tx_win_${bData.id}`;
-              tx.set(doc(db, 'transactions', winTxId), {
-                id: winTxId,
-                uid: uData.uid,
-                numericUid: uData.numericUid,
-                country: uData.country,
-                currency: uData.currency,
-                type: 'win',
-                amount: payout,
-                balanceAfter: nextBal,
-                title: `WinGo ${bData.interval.toUpperCase()} Win (${bData.periodId})`,
-                refId: bData.id,
-                createdAt: now,
+            if (grossPayout > 0) {
+              const availAfter = round2(wData.availableBalance + grossPayout);
+              const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
+              const totalProfitAfter = round2(wData.totalProfit + grossPayout);
+
+              if (wSnap.exists()) {
+                tx.update(walletRef, {
+                  availableBalance: availAfter,
+                  totalBalance: totalAfter,
+                  totalProfit: totalProfitAfter,
+                  updatedAt: serverTimestamp(),
+                });
+              } else {
+                tx.set(walletRef, {
+                  userId: user.uid,
+                  availableBalance: availAfter,
+                  lockedBalance: 0,
+                  vaultBalance: 0,
+                  totalBalance: totalAfter,
+                  totalDeposit: 0,
+                  totalWithdrawal: 0,
+                  totalProfit: totalProfitAfter,
+                  withdrawTurnoverRequired: 0,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+
+              const winTxRef = doc(db, 'transactions', `tx_win_${bet.id}`);
+              tx.set(winTxRef, {
+                userId: user.uid,
+                type: 'BET_WIN',
+                direction: 'CREDIT',
+                amount: grossPayout,
+                balanceBefore: wData.totalBalance,
+                balanceAfter: totalAfter,
+                referenceId: bet.id,
+                note: `WinGo ${bet.interval.toUpperCase()} Win (${bet.periodId})`,
+                createdAt: serverTimestamp(),
               });
             }
 
             return {
-              periodId: bData.periodId,
-              interval: bData.interval,
-              round: finalRound,
-              payout,
-              stake: bData.amount,
+              periodId: bet.periodId,
+              interval: bet.interval,
+              outcome,
+              payout: grossPayout,
+              stake: bet.stakeAmount,
             };
           });
 
@@ -344,9 +333,9 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             popupTimerRef.current = window.setTimeout(() => {
               setResultPopup({
                 periodId: settledOutcome.periodId,
-                number: settledOutcome.round.number,
-                size: settledOutcome.round.size,
-                colors: settledOutcome.round.colors,
+                number: settledOutcome.outcome.winningNumber,
+                size: settledOutcome.outcome.sizeResult,
+                colors: settledOutcome.outcome.colors,
                 outcome: settledOutcome.payout > 0 ? 'won' : 'lost',
                 payout: settledOutcome.payout,
                 totalStake: settledOutcome.stake,
@@ -359,7 +348,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         }
       })();
     }
-  }, [activeInterval, globalConfig.multipliers, myBets, nowMs, roundsById, user.uid]);
+  }, [activeInterval, globalConfig.multipliers, myBets, nowMs, overridesMap, resultsMap, user.uid]);
 
   const openSlip = (betType: 'COLOR' | 'SIZE' | 'NUMBER', selection: string) => {
     if (isBettingLocked) return;
@@ -370,9 +359,9 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   };
 
   const parsedStake = Math.max(0, Number(stakeAmount) || 0);
-  const totalBetCost = Number((parsedStake * multiplier).toFixed(2));
-  const serviceFee = Number((totalBetCost * 0.02).toFixed(2));
-  const contractAmount = Number((totalBetCost - serviceFee).toFixed(2));
+  const totalBetCost = round2(parsedStake * multiplier);
+  const serviceFee = round2(totalBetCost * 0.02);
+  const contractAmount = round2(totalBetCost - serviceFee);
 
   const handlePlaceTrade = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -399,23 +388,47 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     try {
       const betId = `bet_${user.uid.slice(0, 8)}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
       const txId = `tx_${betId}`;
-      const now = new Date().toISOString();
       const targetPeriodId = periodInfo.periodId;
       const targetRoundId = periodInfo.roundId;
+      const targetGameCode = periodInfo.gameCode;
+
+      const m = globalConfig.multipliers;
+      const payoutRate =
+        slipBetType === 'NUMBER'
+          ? m.number
+          : slipBetType === 'SIZE'
+            ? slipSelection === 'BIG'
+              ? m.big
+              : m.small
+            : slipSelection === 'VIOLET'
+              ? m.violet
+              : slipSelection === 'GREEN'
+                ? m.green
+                : m.red;
+      const potentialGrossPayout = round2(contractAmount * payoutRate);
 
       await runTransaction(db, async (tx) => {
+        const walletRef = doc(db, 'wallets', user.uid);
         const userRef = doc(db, 'users', user.uid);
-        const uSnap = await tx.get(userRef);
-        if (!uSnap.exists()) throw new Error('User profile not found.');
-        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
+        const [wSnap, uSnap] = await Promise.all([tx.get(walletRef), tx.get(userRef)]);
 
-        if (uData.balance < totalBetCost) {
+        const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
+        const uData = normalizeUserProfile(
+          user.uid,
+          uSnap.exists() ? (uSnap.data() as Record<string, unknown>) : {},
+          user.email
+        );
+
+        const availBefore = wSnap.exists() ? wData.availableBalance : uData.balance;
+        if (availBefore < totalBetCost) {
           throw new Error('Insufficient wallet balance.');
         }
 
-        const nextBalance = Number((uData.balance - totalBetCost).toFixed(2));
-        const nextTurnover = Math.max(0, Number(((uData.turnoverRequired || 0) - totalBetCost).toFixed(2)));
-        const nextTotalBet = Number(((uData.totalBet || 0) + totalBetCost).toFixed(2));
+        const availAfter = round2(availBefore - totalBetCost);
+        const totalBefore = wSnap.exists() ? wData.totalBalance : availBefore;
+        const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
+        const nextTurnover = Math.max(0, round2(wData.withdrawTurnoverRequired - totalBetCost));
+        const nextTotalBet = round2((uData.totalBet || 0) + totalBetCost);
 
         let nextVip = uData.vipLevel || 0;
         for (const tier of VIP_TIERS) {
@@ -424,75 +437,68 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
           }
         }
 
-        tx.update(userRef, {
-          balance: nextBalance,
-          turnoverRequired: nextTurnover,
-          totalBet: nextTotalBet,
-          vipLevel: nextVip,
-          updatedAt: now,
-        });
+        if (wSnap.exists()) {
+          tx.update(walletRef, {
+            availableBalance: availAfter,
+            totalBalance: totalAfter,
+            withdrawTurnoverRequired: nextTurnover,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(walletRef, {
+            userId: user.uid,
+            availableBalance: availAfter,
+            lockedBalance: 0,
+            vaultBalance: 0,
+            totalBalance: totalAfter,
+            totalDeposit: 0,
+            totalWithdrawal: 0,
+            totalProfit: 0,
+            withdrawTurnoverRequired: 0,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
 
-        const betDoc: BetOrder = {
-          id: betId,
-          uid: uData.uid,
-          numericUid: uData.numericUid,
-          nickname: uData.nickname,
+        if (uSnap.exists()) {
+          tx.update(userRef, {
+            totalBet: nextTotalBet,
+            vipLevel: nextVip,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        tx.set(doc(db, 'bets', betId), {
+          userId: user.uid,
           country: uData.country,
-          currency: uData.currency,
-          interval: activeInterval,
-          periodId: targetPeriodId,
+          gameCode: targetGameCode,
           roundId: targetRoundId,
-          betType: slipBetType,
+          periodId: targetPeriodId,
+          betType: slipBetType === 'SIZE' ? 'BIG_SMALL' : slipBetType,
           selection: slipSelection,
-          amount: totalBetCost,
-          fee: serviceFee,
-          contractAmount,
+          baseAmount: parsedStake,
           multiplier,
-          status: 'pending',
-          payout: 0,
-          createdAt: now,
-        };
-        tx.set(doc(db, 'bets', betId), betDoc);
+          stakeAmount: totalBetCost,
+          payoutRate,
+          potentialGrossPayout,
+          grossPayout: 0,
+          netProfit: 0,
+          status: 'PENDING',
+          settled: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
 
         tx.set(doc(db, 'transactions', txId), {
-          id: txId,
-          uid: uData.uid,
-          numericUid: uData.numericUid,
-          country: uData.country,
-          currency: uData.currency,
-          type: 'bet',
-          amount: -totalBetCost,
-          balanceAfter: nextBalance,
-          title: `WinGo ${activeInterval.toUpperCase()} · ${slipSelection} (${targetPeriodId})`,
-          refId: betId,
-          createdAt: now,
-        });
-
-        // Multi-tier referral commissions
-        const chain = uData.referralChain || (uData.referredByUid ? [uData.referredByUid] : []);
-        const rates = [
-          globalConfig.commissionRates.tier1,
-          globalConfig.commissionRates.tier2,
-          globalConfig.commissionRates.tier3,
-        ];
-        chain.slice(0, 3).forEach((refUid, idx) => {
-          const commAmt = Number((totalBetCost * rates[idx]).toFixed(2));
-          if (commAmt > 0 && refUid && refUid !== uData.uid) {
-            const commId = `comm_${betId}_t${idx + 1}`;
-            tx.set(doc(db, 'commissions', commId), {
-              id: commId,
-              referrerUid: refUid,
-              referredUid: uData.uid,
-              referredNumericUid: uData.numericUid,
-              country: uData.country,
-              currency: uData.currency,
-              tier: (idx + 1) as 1 | 2 | 3,
-              betAmount: totalBetCost,
-              amount: commAmt,
-              status: 'pending',
-              createdAt: now,
-            });
-          }
+          userId: user.uid,
+          type: 'BET_STAKE',
+          direction: 'DEBIT',
+          amount: totalBetCost,
+          balanceBefore: totalBefore,
+          balanceAfter: totalAfter,
+          referenceId: betId,
+          note: `WinGo ${activeInterval.toUpperCase()} · ${slipSelection} (${targetPeriodId})`,
+          createdAt: serverTimestamp(),
         });
       });
 
@@ -507,44 +513,38 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     }
   };
 
-  // Game History shows only settled rounds (not future/current open rounds)
-  const gameHistoryRows = useMemo(() => {
-    return rounds.filter((r) => r.status === 'settled' && r.periodId < periodInfo.periodId);
-  }, [rounds, periodInfo.periodId]);
-
   // Chart rows: include closing round preview when <= 3 seconds remaining
   const chartRows = useMemo(() => {
-    const activeRound = roundsById[periodInfo.roundId];
-    if (isRevealWindow && activeRound) {
-      const rest = gameHistoryRows.filter((r) => r.id !== activeRound.id);
-      return [activeRound, ...rest].slice(0, 15);
+    if (isRevealWindow) {
+      return [activePreviewRound, ...gameHistoryRows.filter((r) => r.id !== activePreviewRound.id)].slice(0, 15);
     }
     return gameHistoryRows.slice(0, 15);
-  }, [gameHistoryRows, isRevealWindow, periodInfo.roundId, roundsById]);
+  }, [activePreviewRound, gameHistoryRows, isRevealWindow]);
 
-  // My History: 10 rows per page, preview closing round result at <= 3s
+  // My History: preview closing round result at <= 3s
   const filteredMyBets = useMemo(() => {
     return myBets.map((b) => {
-      if (b.status === 'pending' && b.roundId === periodInfo.roundId && isRevealWindow) {
-        const preview = roundsById[b.roundId];
-        if (preview) {
-          return {
-            ...b,
-            resultNumber: preview.number,
-            resultSize: preview.size,
-            resultColors: preview.colors,
-          };
-        }
+      if (b.status === 'PENDING' && b.roundId === periodInfo.roundId && isRevealWindow) {
+        return {
+          ...b,
+          resultNumber: activePreviewRound.number,
+          resultSize: activePreviewRound.size,
+          resultColors: activePreviewRound.colors,
+        };
+      }
+      if (b.resultNumber !== undefined && !b.resultColors && b.winningColor) {
+        return { ...b, resultColors: colorResultToDots(b.winningColor) };
       }
       return b;
     });
-  }, [isRevealWindow, myBets, periodInfo.roundId, roundsById]);
+  }, [activePreviewRound, isRevealWindow, myBets, periodInfo.roundId]);
 
   const totalMyPages = Math.max(1, Math.ceil(filteredMyBets.length / 10));
   const pagedMyBets = filteredMyBets.slice((myHistoryPage - 1) * 10, myHistoryPage * 10);
 
   const mm = String(Math.floor(periodInfo.remainingSec / 60)).padStart(2, '0');
   const ss = String(periodInfo.remainingSec % 60).padStart(2, '0');
+  const activeSpec = getGameSpecByInterval(activeInterval);
 
   const renderColorDot = (c: WingoColor) => {
     if (c === 'GREEN') return 'bg-[#16A34A]';
@@ -563,14 +563,14 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     <div className="space-y-5">
       {/* Interval Switcher */}
       <div className="grid grid-cols-4 gap-2 bg-white p-1.5 rounded-2xl border border-slate-200/80 shadow-xs">
-        {WINGO_MARKETS.map((m) => {
-          const active = activeInterval === m.id;
+        {WINGO_GAMES.map((m) => {
+          const active = activeInterval === m.interval;
           return (
             <button
-              key={m.id}
+              key={m.gameCode}
               type="button"
               onClick={() => {
-                onChangeInterval(m.id);
+                onChangeInterval(m.interval);
                 setMyHistoryPage(1);
               }}
               className={`py-2.5 px-2 rounded-xl text-center transition-all ${
@@ -598,7 +598,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             <div className="text-xs font-bold text-slate-900/75 flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5" />
               <span>
-                WinGo {activeInterval.toUpperCase()} · {t.period}
+                {activeSpec.label} · {t.period}
               </span>
             </div>
             <div className="mt-1 text-xl sm:text-2xl font-extrabold font-mono tabular-nums tracking-tight text-slate-950">
@@ -661,39 +661,39 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             </div>
           )}
 
-          {/* Color Buttons */}
+          {/* Color Buttons (clean, no 2x / 4.5x labels) */}
           <div className="grid grid-cols-3 gap-2.5">
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'GREEN')}
               className="h-12 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-bold text-sm shadow-xs transition-all active:scale-[0.98]"
             >
-              {t.green} · {globalConfig.multipliers.green}x
+              {t.green}
             </button>
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'VIOLET')}
               className="h-12 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-bold text-sm shadow-xs transition-all active:scale-[0.98]"
             >
-              {t.violet} · {globalConfig.multipliers.violet}x
+              {t.violet}
             </button>
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'RED')}
               className="h-12 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold text-sm shadow-xs transition-all active:scale-[0.98]"
             >
-              {t.red} · {globalConfig.multipliers.red}x
+              {t.red}
             </button>
           </div>
 
-          {/* 0 - 9 Number Grid */}
+          {/* 0 - 9 Number Grid (clean spheres, no 9x label below) */}
           <div className="mt-4 grid grid-cols-5 gap-2.5 bg-slate-50/90 p-3.5 rounded-2xl border border-slate-100">
             {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
               <button
                 key={num}
                 type="button"
                 onClick={() => openSlip('NUMBER', String(num))}
-                className="flex flex-col items-center justify-center py-1.5 rounded-xl hover:bg-white transition-all active:scale-95"
+                className="flex flex-col items-center justify-center py-2 rounded-xl hover:bg-white transition-all active:scale-95"
               >
                 <span
                   className={`w-11 h-11 rounded-full font-display font-extrabold text-lg flex items-center justify-center shadow-xs ${numberBallClass(
@@ -702,14 +702,11 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 >
                   {num}
                 </span>
-                <span className="text-[10px] font-mono text-slate-500 mt-1">
-                  {globalConfig.multipliers.number}x
-                </span>
               </button>
             ))}
           </div>
 
-          {/* BIG / SMALL Buttons (Strictly NO "5-9" or "0-4" text!) */}
+          {/* BIG / SMALL Buttons */}
           <div className="mt-4 grid grid-cols-2 gap-3">
             <button
               type="button"
@@ -760,45 +757,36 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm">
-                    {gameHistoryRows.length === 0 ? (
-                      <tr>
-                        <td colSpan={4} className="py-8 text-center text-xs text-slate-400">
-                          Rounds appear automatically as each period settles.
+                    {gameHistoryRows.slice(0, 12).map((row) => (
+                      <tr key={row.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 pr-3 font-mono tabular-nums text-xs font-semibold text-slate-700">
+                          {row.periodId}
+                        </td>
+                        <td className="py-3 px-3 text-center">
+                          <span
+                            className={`inline-flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold font-mono ${numberBallClass(
+                              row.number
+                            )}`}
+                          >
+                            {row.number}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-center text-xs font-bold text-slate-800">
+                          {row.size === 'BIG' ? t.big : t.small}
+                        </td>
+                        <td className="py-3 pl-3 text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {row.colors.map((c) => (
+                              <span
+                                key={c}
+                                className={`w-3 h-3 rounded-full inline-block ${renderColorDot(c)}`}
+                                title={c}
+                              />
+                            ))}
+                          </div>
                         </td>
                       </tr>
-                    ) : (
-                      gameHistoryRows.slice(0, 12).map((row) => (
-                        <tr key={row.id} className="hover:bg-slate-50/70">
-                          <td className="py-3 pr-3 font-mono tabular-nums text-xs font-semibold text-slate-700">
-                            {row.periodId}
-                          </td>
-                          <td className="py-3 px-3 text-center">
-                            <span
-                              className={`inline-flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold font-mono ${numberBallClass(
-                                row.number
-                              )}`}
-                            >
-                              {row.number}
-                            </span>
-                          </td>
-                          {/* Non-clickable Big/Small cell (no fairness proof popup) */}
-                          <td className="py-3 px-3 text-center text-xs font-bold text-slate-800">
-                            {row.size === 'BIG' ? t.big : t.small}
-                          </td>
-                          <td className="py-3 pl-3 text-right">
-                            <div className="inline-flex items-center justify-end gap-1.5">
-                              {row.colors.map((c) => (
-                                <span
-                                  key={c}
-                                  className={`w-3 h-3 rounded-full inline-block ${renderColorDot(c)}`}
-                                  title={c}
-                                />
-                              ))}
-                            </div>
-                          </td>
-                        </tr>
-                      ))
-                    )}
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -806,48 +794,44 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
             {historyTab === 'chart' && (
               <div className="space-y-2.5">
-                {chartRows.length === 0 ? (
-                  <p className="py-8 text-center text-xs text-slate-400">No trend data yet.</p>
-                ) : (
-                  chartRows.map((row) => {
-                    const isPreview = row.periodId === periodInfo.periodId && isRevealWindow;
-                    return (
-                      <div
-                        key={row.id}
-                        className="flex items-center justify-between py-2 px-3 rounded-xl bg-slate-50/70 border border-slate-100"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono tabular-nums text-xs font-semibold text-slate-700">
-                            {row.periodId}
-                          </span>
-                          {isPreview && (
-                            <span className="text-[11px] font-bold text-[#CA8A04]">Closing</span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1">
-                          {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => {
-                            const hit = row.number === n;
-                            return (
-                              <span
-                                key={n}
-                                className={`w-6 h-6 rounded-full text-[11px] font-mono flex items-center justify-center ${
-                                  hit
-                                    ? `${numberBallClass(n)} font-bold shadow-xs`
-                                    : 'text-slate-300 bg-white border border-slate-100'
-                                }`}
-                              >
-                                {n}
-                              </span>
-                            );
-                          })}
-                        </div>
-                        <span className="text-xs font-bold text-slate-700 w-12 text-right">
-                          {row.size === 'BIG' ? t.big : t.small}
+                {chartRows.map((row) => {
+                  const isPreview = row.periodId === periodInfo.periodId && isRevealWindow;
+                  return (
+                    <div
+                      key={row.id}
+                      className="flex items-center justify-between py-2 px-3 rounded-xl bg-slate-50/70 border border-slate-100"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono tabular-nums text-xs font-semibold text-slate-700">
+                          {row.periodId}
                         </span>
+                        {isPreview && (
+                          <span className="text-[11px] font-bold text-[#CA8A04]">Closing</span>
+                        )}
                       </div>
-                    );
-                  })
-                )}
+                      <div className="flex items-center gap-1">
+                        {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => {
+                          const hit = row.number === n;
+                          return (
+                            <span
+                              key={n}
+                              className={`w-6 h-6 rounded-full text-[11px] font-mono flex items-center justify-center ${
+                                hit
+                                  ? `${numberBallClass(n)} font-bold shadow-xs`
+                                  : 'text-slate-300 bg-white border border-slate-100'
+                              }`}
+                            >
+                              {n}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <span className="text-xs font-bold text-slate-700 w-12 text-right">
+                        {row.size === 'BIG' ? t.big : t.small}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -880,16 +864,16 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                         <div className="text-right shrink-0">
                           <div
                             className={`text-xs font-bold font-mono tabular-nums ${
-                              b.status === 'won'
+                              b.status === 'WON'
                                 ? 'text-[#16A34A]'
-                                : b.status === 'lost'
+                                : b.status === 'LOST'
                                   ? 'text-[#DC2626]'
                                   : 'text-amber-600'
                             }`}
                           >
-                            {b.status === 'won'
+                            {b.status === 'WON'
                               ? `+${formatCurrency(b.payout, b.country)}`
-                              : b.status === 'lost'
+                              : b.status === 'LOST'
                                 ? `-${formatCurrency(b.amount, b.country)}`
                                 : b.resultNumber !== undefined
                                   ? `Preview ${b.resultNumber}`
@@ -904,7 +888,6 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                   )}
                 </div>
 
-                {/* Pagination (< and >) */}
                 {filteredMyBets.length > 0 && (
                   <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
                     <button

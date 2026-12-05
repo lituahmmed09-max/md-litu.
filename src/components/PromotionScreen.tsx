@@ -2,16 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   doc,
-  limit,
   onSnapshot,
-  orderBy,
   query,
   runTransaction,
+  serverTimestamp,
   where,
 } from 'firebase/firestore';
 import { Check, Copy, Search, Share2, Users, X } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { formatCurrency, formatLocalTime, normalizeUserProfile } from '../lib/constants';
+import { auth, db } from '../lib/firebase';
+import { formatCurrency, formatLocalTime, round2 } from '../lib/constants';
+import { normalizeWalletDoc } from '../lib/androidSync';
 import { getTranslations } from '../lib/i18n';
 import type {
   CommissionRecord,
@@ -44,25 +44,27 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
     const uid = user?.uid || auth.currentUser?.uid;
     if (!auth.currentUser || !uid) return;
     const unsubRef = onSnapshot(
-      query(
-        collection(db, 'referrals'),
-        where('referrerUid', '==', uid),
-        orderBy('createdAt', 'desc'),
-        limit(200)
-      ),
-      (snap) => setReferrals(snap.docs.map((d) => d.data() as ReferralRecord)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'referrals')
+      query(collection(db, 'referrals'), where('referrerUid', '==', uid)),
+      (snap) => {
+        setReferrals(
+          snap.docs
+            .map((d) => d.data() as ReferralRecord)
+            .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        );
+      },
+      (err) => console.warn('referrals listener warning:', err)
     );
 
     const unsubComm = onSnapshot(
-      query(
-        collection(db, 'commissions'),
-        where('referrerUid', '==', uid),
-        orderBy('createdAt', 'desc'),
-        limit(100)
-      ),
-      (snap) => setCommissions(snap.docs.map((d) => d.data() as CommissionRecord)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'commissions')
+      query(collection(db, 'commissions'), where('referrerUid', '==', uid)),
+      (snap) => {
+        setCommissions(
+          snap.docs
+            .map((d) => d.data() as CommissionRecord)
+            .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        );
+      },
+      (err) => console.warn('commissions listener warning:', err)
     );
 
     return () => {
@@ -82,31 +84,36 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
         try {
           await runTransaction(db, async (tx) => {
             const cRef = doc(db, 'commissions', c.id);
-            const uRef = doc(db, 'users', user.uid);
-            const [cSnap, uSnap] = await Promise.all([tx.get(cRef), tx.get(uRef)]);
-            if (!cSnap.exists() || !uSnap.exists()) return;
+            const wRef = doc(db, 'wallets', user.uid);
+            const [cSnap, wSnap] = await Promise.all([tx.get(cRef), tx.get(wRef)]);
+            if (!cSnap.exists()) return;
             const cData = cSnap.data() as CommissionRecord;
             if (cData.status !== 'pending') return;
-            const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
 
-            const now = new Date().toISOString();
-            const nextBal = Number((uData.balance + cData.amount).toFixed(2));
-            tx.update(cRef, { status: 'claimed', claimedAt: now });
-            tx.update(uRef, { balance: nextBal, updatedAt: now });
+            const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
+            const availAfter = round2(wData.availableBalance + cData.amount);
+            const totalBefore = wData.totalBalance;
+            const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
 
-            const txId = `tx_comm_${cData.id}`;
-            tx.set(doc(db, 'transactions', txId), {
-              id: txId,
-              uid: uData.uid,
-              numericUid: uData.numericUid,
-              country: uData.country,
-              currency: uData.currency,
-              type: 'commission',
+            tx.update(cRef, { status: 'claimed', claimedAt: new Date().toISOString() });
+            if (wSnap.exists()) {
+              tx.update(wRef, {
+                availableBalance: availAfter,
+                totalBalance: totalAfter,
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            tx.set(doc(collection(db, 'transactions')), {
+              userId: user.uid,
+              type: 'COMMISSION',
+              direction: 'CREDIT',
               amount: cData.amount,
-              balanceAfter: nextBal,
-              title: `Tier ${cData.tier} Commission (UID ${cData.referredNumericUid})`,
-              refId: cData.id,
-              createdAt: now,
+              balanceBefore: totalBefore,
+              balanceAfter: totalAfter,
+              referenceId: cData.id,
+              note: `Tier ${cData.tier} Commission (UID ${cData.referredNumericUid})`,
+              createdAt: serverTimestamp(),
             });
           });
         } catch (err) {
@@ -118,7 +125,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
   }, [commissions, user.uid]);
 
   const totalCommission = useMemo(
-    () => commissions.reduce((sum, c) => sum + c.amount, 0),
+    () => commissions.reduce((sum, c) => sum + (Number(c.amount) || 0), 0),
     [commissions]
   );
 
@@ -126,7 +133,9 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
     const q = uidSearch.trim().toLowerCase();
     if (!q) return referrals;
     return referrals.filter(
-      (r) => r.referredNumericUid.includes(q) || r.referredNickname.toLowerCase().includes(q)
+      (r) =>
+        String(r.referredNumericUid || '').includes(q) ||
+        String(r.referredNickname || '').toLowerCase().includes(q)
     );
   }, [referrals, uidSearch]);
 

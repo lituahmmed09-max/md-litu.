@@ -86,8 +86,12 @@ export const DEFAULT_BD_CONFIG: PlatformCountryConfig = {
   maxDailyWithdrawals: 3,
   channels: [
     {
+      docId: 'bd_bkash',
       method: 'bkash',
+      androidMethod: 'BKASH',
       label: 'bKash',
+      channel: 'Send Money',
+      country: 'BD',
       enabled: true,
       accountNumber: '01700000000',
       accountName: 'RWIN BD Merchant',
@@ -98,8 +102,12 @@ export const DEFAULT_BD_CONFIG: PlatformCountryConfig = {
       maxWithdraw: 25000,
     },
     {
+      docId: 'bd_nagad',
       method: 'nagad',
+      androidMethod: 'NAGAD',
       label: 'Nagad',
+      channel: 'Send Money',
+      country: 'BD',
       enabled: true,
       accountNumber: '01800000000',
       accountName: 'RWIN BD Agent',
@@ -110,16 +118,20 @@ export const DEFAULT_BD_CONFIG: PlatformCountryConfig = {
       maxWithdraw: 25000,
     },
     {
+      docId: 'all_usdt',
       method: 'usdt',
+      androidMethod: 'USDT',
       label: 'USDT (TRC-20)',
+      channel: 'TRC20',
+      country: 'ALL',
       enabled: true,
       accountNumber: 'TRWIN8x9kP2mVq7cN4dL5sZ3wY6tG1hJ9',
       accountName: 'TRC-20 Treasury',
       extraInfo: 'TRON Network Only',
-      minDeposit: 1220,
-      maxDeposit: 500000,
-      minWithdraw: 1200,
-      maxWithdraw: 500000,
+      minDeposit: 10,
+      maxDeposit: 5000,
+      minWithdraw: 10,
+      maxWithdraw: 5000,
     },
   ],
   updatedAt: '2026-01-01T00:00:00.000Z',
@@ -137,8 +149,12 @@ export const DEFAULT_IN_CONFIG: PlatformCountryConfig = {
   maxDailyWithdrawals: 3,
   channels: [
     {
+      docId: 'in_upi',
       method: 'upi',
+      androidMethod: 'UPI',
       label: 'UPI',
+      channel: 'UPI',
+      country: 'IN',
       enabled: true,
       accountNumber: 'rwinpay@okicici',
       accountName: 'RWIN IN Payments',
@@ -149,8 +165,12 @@ export const DEFAULT_IN_CONFIG: PlatformCountryConfig = {
       maxWithdraw: 50000,
     },
     {
+      docId: 'in_bank',
       method: 'bank',
+      androidMethod: 'BANK',
       label: 'Bank Transfer',
+      channel: 'IMPS/NEFT',
+      country: 'IN',
       enabled: true,
       accountNumber: '409001829310',
       accountName: 'RWIN India Escrow',
@@ -161,16 +181,20 @@ export const DEFAULT_IN_CONFIG: PlatformCountryConfig = {
       maxWithdraw: 100000,
     },
     {
+      docId: 'all_usdt',
       method: 'usdt',
+      androidMethod: 'USDT',
       label: 'USDT (TRC-20)',
+      channel: 'TRC20',
+      country: 'ALL',
       enabled: true,
       accountNumber: 'TRWIN8x9kP2mVq7cN4dL5sZ3wY6tG1hJ9',
       accountName: 'TRC-20 Treasury',
       extraInfo: 'TRON Network Only',
-      minDeposit: 880,
-      maxDeposit: 500000,
-      minWithdraw: 860,
-      maxWithdraw: 500000,
+      minDeposit: 10,
+      maxDeposit: 5000,
+      minWithdraw: 10,
+      maxWithdraw: 5000,
     },
   ],
   updatedAt: '2026-01-01T00:00:00.000Z',
@@ -276,6 +300,12 @@ export const VIP_TIERS = Array.from({ length: 11 }, (_, level) => ({
   levelUpBonus: level === 0 ? 0 : level * 150,
 }));
 
+export function round2(val: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * 100) / 100;
+}
+
 export function getCurrencySymbol(country: CountryCode): '৳' | '₹' {
   return country === 'BD' ? '৳' : '₹';
 }
@@ -344,6 +374,15 @@ export function formatCurrency(amount: number | undefined | null, country: Count
   return `${sym}${formatted}`;
 }
 
+export function formatUsd(amount: number | undefined | null): string {
+  const safeAmt = Number(amount || 0);
+  const formatted = safeAmt.toLocaleString('en-US', {
+    minimumFractionDigits: safeAmt % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+  return `$${formatted}`;
+}
+
 export function maskDisplayName(name: string): string {
   const clean = (name || 'Player').trim();
   if (clean.length <= 6) {
@@ -361,41 +400,6 @@ export function getColorsForNumber(num: number): WingoColor[] {
 
 export function getSizeForNumber(num: number): WingoSize {
   return num >= 5 ? 'BIG' : 'SMALL';
-}
-
-export function getUtcPeriodInfo(interval: WingoInterval, nowMs: number = Date.now()) {
-  const durationSec = INTERVAL_SECONDS[interval];
-  const durationMs = durationSec * 1000;
-  const epochIndex = Math.floor(nowMs / durationMs);
-  const roundEndMs = (epochIndex + 1) * durationMs;
-  const remainingSec = Math.max(0, Math.ceil((roundEndMs - nowMs) / 1000));
-  const d = new Date(epochIndex * durationMs);
-  const yyyy = d.getUTCFullYear();
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
-  const dayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-  const indexInDay = Math.floor((epochIndex * durationMs - dayStartMs) / durationMs) + 1;
-  const intervalCode = interval === '30s' ? '1' : interval === '1m' ? '2' : interval === '3m' ? '3' : '4';
-  const periodId = `${yyyy}${mm}${dd}${intervalCode}${String(indexInDay).padStart(4, '0')}`;
-  const roundId = `${interval}_${periodId}`;
-  return {
-    periodId,
-    roundId,
-    remainingSec,
-    epochIndex,
-    durationSec,
-    roundEndMs,
-  };
-}
-
-export function deterministicNumberForPeriod(periodId: string, interval: WingoInterval): number {
-  const seedStr = `${interval}_${periodId}_RWIN`;
-  let hash = 2166136261;
-  for (let i = 0; i < seedStr.length; i++) {
-    hash ^= seedStr.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return Math.abs(hash) % 10;
 }
 
 export function generateNumericUid(): string {
@@ -427,14 +431,20 @@ export function normalizeUserProfile(
   raw: Record<string, unknown>,
   fallbackEmail = ''
 ): UserProfile {
-  const uid = String(raw.uid || docId || '');
+  const uid = String(raw.userId || raw.uid || docId || '');
   const email = String(raw.email || fallbackEmail || '').toLowerCase();
-  const isOwner = email === OWNER_EMAIL.toLowerCase() || raw.role === 'SUPER_ADMIN';
+  const isOwner =
+    email === OWNER_EMAIL.toLowerCase() ||
+    String(raw.role || '').toUpperCase() === 'SUPER_ADMIN' ||
+    String(raw.role || '').toUpperCase() === 'ADMIN' ||
+    String(raw.role || '').toUpperCase() === 'OWNER';
   const country: CountryCode = raw.country === 'IN' ? 'IN' : 'BD';
   const currency = country === 'IN' ? 'INR' : 'BDT';
 
-  let fallbackNumeric = String(raw.numericUid || raw.publicUid || raw.uidNumber || raw.memberId || '');
-  if (!/^[0-9]{7,12}$/.test(fallbackNumeric)) {
+  let fallbackNumeric = String(
+    raw.rwinId || raw.numericUid || raw.publicUid || raw.uidNumber || raw.memberId || ''
+  );
+  if (!/^[0-9]{6,12}$/.test(fallbackNumeric)) {
     let h = 0;
     for (let i = 0; i < uid.length; i++) {
       h = (h * 31 + uid.charCodeAt(i)) >>> 0;
@@ -442,7 +452,9 @@ export function normalizeUserProfile(
     fallbackNumeric = String(1000000 + (h % 8999999));
   }
 
-  const inviteCode = String(raw.inviteCode || raw.referralCode || `RW${fallbackNumeric.slice(-6)}`).toUpperCase();
+  const inviteCode = String(
+    raw.referralCode || raw.inviteCode || `RW${fallbackNumeric.slice(-6)}`
+  ).toUpperCase();
   const rawNickname = String(
     raw.nickname || raw.displayName || raw.name || (email ? email.split('@')[0] : '') || 'Player'
   ).trim();
@@ -458,25 +470,32 @@ export function normalizeUserProfile(
     currency,
     language: raw.language === 'BN' || raw.language === 'HI' || raw.language === 'EN' ? raw.language : 'EN',
     role: isOwner ? 'SUPER_ADMIN' : 'user',
-    status: raw.status === 'suspended' ? 'suspended' : 'active',
+    status: String(raw.status || '').toLowerCase() === 'suspended' ? 'suspended' : 'active',
     inviteCode,
     ...(raw.referredByUid ? { referredByUid: String(raw.referredByUid) } : {}),
     ...(raw.referredByCode ? { referredByCode: String(raw.referredByCode) } : {}),
     referralChain: Array.isArray(raw.referralChain) ? raw.referralChain.map(String) : [],
-    balance: Number(raw.balance ?? raw.walletBalance ?? 0) || 0,
+    balance: Number(raw.availableBalance ?? raw.balance ?? raw.walletBalance ?? 0) || 0,
+    lockedBalance: Number(raw.lockedBalance ?? 0) || 0,
     vaultBalance: Number(raw.vaultBalance ?? raw.safeBalance ?? 0) || 0,
-    turnoverRequired: Number(raw.turnoverRequired ?? 0) || 0,
+    totalBalance: Number(raw.totalBalance ?? raw.balance ?? 0) || 0,
+    turnoverRequired: Number(raw.withdrawTurnoverRequired ?? raw.turnoverRequired ?? 0) || 0,
     totalDeposit: Number(raw.totalDeposit ?? 0) || 0,
-    totalWithdraw: Number(raw.totalWithdraw ?? 0) || 0,
+    totalWithdraw: Number(raw.totalWithdrawal ?? raw.totalWithdraw ?? 0) || 0,
     totalBet: Number(raw.totalBet ?? 0) || 0,
-    vipLevel: Math.min(10, Math.max(0, Number(raw.vipLevel ?? 0) || 0)),
-    dailyCheckInLastDate: typeof raw.dailyCheckInLastDate === 'string' ? raw.dailyCheckInLastDate : undefined,
-    dailyCheckInStreak: Number(raw.dailyCheckInStreak ?? 0) || 0,
+    totalProfit: Number(raw.totalProfit ?? 0) || 0,
+    vipLevel: Math.min(10, Math.max(0, Math.trunc(Number(raw.vipLevel ?? 0) || 0))),
+    dailyCheckInLastDate:
+      typeof raw.lastCheckInDate === 'string'
+        ? raw.lastCheckInDate
+        : typeof raw.dailyCheckInLastDate === 'string'
+          ? raw.dailyCheckInLastDate
+          : undefined,
+    dailyCheckInStreak: Math.trunc(Number(raw.checkInStreak ?? raw.dailyCheckInStreak ?? 0) || 0),
     todayWithdrawDate: typeof raw.todayWithdrawDate === 'string' ? raw.todayWithdrawDate : undefined,
-    todayWithdrawCount: Number(raw.todayWithdrawCount ?? 0) || 0,
+    todayWithdrawCount: Math.trunc(Number(raw.todayWithdrawCount ?? 0) || 0),
     savedAccounts: Array.isArray(raw.savedAccounts) ? raw.savedAccounts : [],
     createdAt: safeToDate(raw.createdAt).toISOString(),
     updatedAt: safeToDate(raw.updatedAt).toISOString(),
   };
 }
-

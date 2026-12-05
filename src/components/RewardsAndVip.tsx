@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { doc, runTransaction } from 'firebase/firestore';
+import { collection, doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { Award, CheckCircle2, Gift, ShieldCheck, Ticket } from 'lucide-react';
 import { db } from '../lib/firebase';
-import { formatCurrency, getLocalDateString, normalizeUserProfile, VIP_TIERS } from '../lib/constants';
+import { formatCurrency, getLocalDateString, round2, VIP_TIERS } from '../lib/constants';
+import { normalizeAppConfig, normalizeGiftCode, normalizeWalletDoc } from '../lib/androidSync';
 import { getTranslations } from '../lib/i18n';
-import type { LanguageCode, PlatformCountryConfig, PromoCode, UserProfile } from '../types/rwin';
+import type { LanguageCode, PlatformCountryConfig, UserProfile } from '../types/rwin';
 
 interface RewardsAndVipProps {
   user: UserProfile;
@@ -29,17 +30,16 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const todayStr = getLocalDateString(user.country);
-  const yesterdayStr = getLocalDateString(user.country, new Date(Date.now() - 86400000));
   const alreadyClaimedToday = user.dailyCheckInLastDate === todayStr;
 
-  const currentStreak =
-    user.dailyCheckInLastDate === todayStr
-      ? user.dailyCheckInStreak || 1
-      : user.dailyCheckInLastDate === yesterdayStr
-        ? user.dailyCheckInStreak || 0
-        : 0;
+  const currentStreak = Math.max(0, Math.trunc(Number(user.dailyCheckInStreak || 0)));
+  const nextStreakPreview = (currentStreak % 7) + 1;
+  const completedCount = alreadyClaimedToday
+    ? currentStreak === 0
+      ? 1
+      : ((currentStreak - 1) % 7) + 1
+    : currentStreak % 7;
 
-  const nextDayIndex = Math.min(6, currentStreak % 7);
   const baseReward = Math.max(10, countryConfig.dailyRewardBase || 10);
   const streakInc = Math.max(0, countryConfig.dailyRewardStreakIncrement || 0);
 
@@ -49,48 +49,89 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
     setFeedback(null);
     try {
       let credited = 0;
+      let claimedDay = 1;
       await runTransaction(db, async (tx) => {
         const userRef = doc(db, 'users', user.uid);
-        const uSnap = await tx.get(userRef);
-        if (!uSnap.exists()) throw new Error('User not found.');
-        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
+        const walletRef = doc(db, 'wallets', user.uid);
+        const configRef = doc(db, 'settings', 'app_config');
 
-        if (uData.dailyCheckInLastDate === todayStr) {
-          throw new Error('Daily reward already claimed today.');
+        const [uSnap, wSnap, cSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(walletRef),
+          tx.get(configRef),
+        ]);
+
+        if (!uSnap.exists()) throw new Error('User profile not found.');
+        const rawUser = uSnap.data() as Record<string, unknown>;
+        const userCountry = rawUser.country === 'IN' ? 'IN' : 'BD';
+        const today = getLocalDateString(userCountry);
+        const lastDate = String(rawUser.lastCheckInDate || rawUser.dailyCheckInLastDate || '');
+        if (lastDate === today) {
+          throw new Error('Already claimed today');
         }
 
-        const prevStreak = uData.dailyCheckInLastDate === yesterdayStr ? uData.dailyCheckInStreak || 0 : 0;
-        const nextStreak = prevStreak + 1;
-        const daySlot = (nextStreak - 1) % 7;
-        credited = baseReward + daySlot * streakInc;
+        const appCfg = normalizeAppConfig(cSnap.exists() ? (cSnap.data() as Record<string, unknown>) : {});
+        const base = userCountry === 'BD' ? appCfg.dailyRewardBd : appCfg.dailyRewardIn;
+        const step = userCountry === 'BD' ? appCfg.dailyRewardStepBd : appCfg.dailyRewardStepIn;
 
-        const now = new Date().toISOString();
-        const nextBalance = Number((uData.balance + credited).toFixed(2));
+        const prevStreak = Math.trunc(Number(rawUser.checkInStreak ?? rawUser.dailyCheckInStreak ?? 0) || 0);
+        const newStreak = (prevStreak % 7) + 1;
+        const rewardAmount = Math.max(10, round2(base + step * (newStreak - 1)));
+        credited = rewardAmount;
+        claimedDay = newStreak;
+
+        const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
+        const availAfter = round2(wData.availableBalance + rewardAmount);
+        const totalBefore = wData.totalBalance;
+        const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
+        const totalProfitAfter = round2(wData.totalProfit + rewardAmount);
+
         tx.update(userRef, {
-          balance: nextBalance,
-          dailyCheckInLastDate: todayStr,
-          dailyCheckInStreak: nextStreak,
-          updatedAt: now,
+          lastCheckInDate: today,
+          checkInStreak: newStreak,
+          updatedAt: serverTimestamp(),
         });
 
-        const txId = `tx_daily_${uData.uid.slice(0, 6)}_${todayStr}`;
-        tx.set(doc(db, 'transactions', txId), {
-          id: txId,
-          uid: uData.uid,
-          numericUid: uData.numericUid,
-          country: uData.country,
-          currency: uData.currency,
-          type: 'daily_reward',
-          amount: credited,
-          balanceAfter: nextBalance,
-          title: `Daily Check-In Day ${(daySlot % 7) + 1}`,
-          createdAt: now,
+        if (wSnap.exists()) {
+          tx.update(walletRef, {
+            availableBalance: availAfter,
+            totalBalance: totalAfter,
+            totalProfit: totalProfitAfter,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(walletRef, {
+            userId: user.uid,
+            availableBalance: availAfter,
+            lockedBalance: 0,
+            vaultBalance: 0,
+            totalBalance: totalAfter,
+            totalDeposit: 0,
+            totalWithdrawal: 0,
+            totalProfit: totalProfitAfter,
+            withdrawTurnoverRequired: 0,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const txRef = doc(collection(db, 'transactions'));
+        tx.set(txRef, {
+          userId: user.uid,
+          type: 'DAILY_CHECKIN',
+          direction: 'CREDIT',
+          amount: rewardAmount,
+          balanceBefore: totalBefore,
+          balanceAfter: totalAfter,
+          referenceId: today,
+          note: `Daily check-in Day ${newStreak}`,
+          createdAt: serverTimestamp(),
         });
       });
 
       setFeedback({
         type: 'ok',
-        text: `Daily reward ${formatCurrency(credited, user.country)} credited!`,
+        text: `Day ${claimedDay} check-in claimed! +${formatCurrency(credited, user.country)} credited.`,
       });
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Claim failed.' });
@@ -108,58 +149,83 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
     try {
       let amountAwarded = 0;
       await runTransaction(db, async (tx) => {
-        const promoRef = doc(db, 'promoCodes', code);
+        const giftRef = doc(db, 'giftCodes', code);
+        const legacyPromoRef = doc(db, 'promoCodes', code);
         const redemptionId = `${code}_${user.uid}`;
         const redemptionRef = doc(db, 'promoRedemptions', redemptionId);
-        const userRef = doc(db, 'users', user.uid);
+        const walletRef = doc(db, 'wallets', user.uid);
 
-        const [pSnap, rSnap, uSnap] = await Promise.all([
-          tx.get(promoRef),
+        const [gSnap, pSnap, rSnap, wSnap] = await Promise.all([
+          tx.get(giftRef),
+          tx.get(legacyPromoRef),
           tx.get(redemptionRef),
-          tx.get(userRef),
+          tx.get(walletRef),
         ]);
 
-        if (!pSnap.exists()) throw new Error('Gift code not found.');
-        const pData = pSnap.data() as PromoCode;
+        const targetSnap = gSnap.exists() ? gSnap : pSnap.exists() ? pSnap : null;
+        if (!targetSnap) throw new Error('Gift code not found.');
+        const targetRef = gSnap.exists() ? giftRef : legacyPromoRef;
+        const pData = normalizeGiftCode(code, targetSnap.data() as Record<string, unknown>);
+
         if (!pData.active) throw new Error('Gift code is inactive.');
         if (pData.country !== 'ALL' && pData.country !== user.country) {
           throw new Error('Gift code is not valid for your region.');
         }
         if (pData.usedCount >= pData.maxUses) throw new Error('Gift code redemption limit reached.');
         if (rSnap.exists()) throw new Error('You have already redeemed this gift code.');
-        if (!uSnap.exists()) throw new Error('User profile not found.');
 
-        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
-        amountAwarded = uData.country === 'BD' ? pData.amountBD : pData.amountIN;
+        amountAwarded = user.country === 'BD' ? pData.amountBD : pData.amountIN;
         if (amountAwarded <= 0) throw new Error('Invalid reward amount for your currency.');
 
-        const now = new Date().toISOString();
-        const nextBalance = Number((uData.balance + amountAwarded).toFixed(2));
+        const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
+        const availAfter = round2(wData.availableBalance + amountAwarded);
+        const totalBefore = wData.totalBalance;
+        const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
 
-        tx.update(promoRef, { usedCount: pData.usedCount + 1 });
+        tx.update(targetRef, { usedCount: pData.usedCount + 1, updatedAt: serverTimestamp() });
         tx.set(redemptionRef, {
           id: redemptionId,
           code,
-          uid: uData.uid,
+          userId: user.uid,
+          uid: user.uid,
           amount: amountAwarded,
-          currency: uData.currency,
-          createdAt: now,
+          currency: user.currency,
+          createdAt: serverTimestamp(),
         });
-        tx.update(userRef, { balance: nextBalance, updatedAt: now });
 
-        const txId = `tx_promo_${code}_${uData.uid.slice(0, 6)}`;
-        tx.set(doc(db, 'transactions', txId), {
-          id: txId,
-          uid: uData.uid,
-          numericUid: uData.numericUid,
-          country: uData.country,
-          currency: uData.currency,
-          type: 'promo_code',
+        if (wSnap.exists()) {
+          tx.update(walletRef, {
+            availableBalance: availAfter,
+            totalBalance: totalAfter,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(walletRef, {
+            userId: user.uid,
+            availableBalance: availAfter,
+            lockedBalance: 0,
+            vaultBalance: 0,
+            totalBalance: totalAfter,
+            totalDeposit: 0,
+            totalWithdrawal: 0,
+            totalProfit: 0,
+            withdrawTurnoverRequired: 0,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const txRef = doc(collection(db, 'transactions'));
+        tx.set(txRef, {
+          userId: user.uid,
+          type: 'GIFT_CODE',
+          direction: 'CREDIT',
           amount: amountAwarded,
-          balanceAfter: nextBalance,
-          title: `Gift Code ${code}`,
-          refId: code,
-          createdAt: now,
+          balanceBefore: totalBefore,
+          balanceAfter: totalAfter,
+          referenceId: code,
+          note: `Gift Code ${code}`,
+          createdAt: serverTimestamp(),
         });
       });
 
@@ -177,50 +243,55 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
 
   const handleVaultTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    const amt = Number(vaultAmount);
+    const amt = round2(Number(vaultAmount));
     if (!amt || amt <= 0) return;
 
     setVaultBusy(true);
     setFeedback(null);
     try {
       await runTransaction(db, async (tx) => {
-        const userRef = doc(db, 'users', user.uid);
-        const uSnap = await tx.get(userRef);
-        if (!uSnap.exists()) throw new Error('User not found.');
-        const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
+        const walletRef = doc(db, 'wallets', user.uid);
+        const wSnap = await tx.get(walletRef);
+        const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
 
-        const now = new Date().toISOString();
-        let nextMain = uData.balance;
-        let nextVault = uData.vaultBalance || 0;
+        let nextAvail = wData.availableBalance;
+        let nextVault = wData.vaultBalance;
 
         if (vaultDirection === 'in') {
-          if (uData.balance < amt) throw new Error('Insufficient main wallet balance.');
-          nextMain = Number((uData.balance - amt).toFixed(2));
-          nextVault = Number((nextVault + amt).toFixed(2));
+          if (wData.availableBalance < amt) throw new Error('Insufficient main wallet balance.');
+          nextAvail = round2(wData.availableBalance - amt);
+          nextVault = round2(wData.vaultBalance + amt);
         } else {
-          if (nextVault < amt) throw new Error('Insufficient Safe Vault balance.');
-          nextVault = Number((nextVault - amt).toFixed(2));
-          nextMain = Number((uData.balance + amt).toFixed(2));
+          if (wData.vaultBalance < amt) throw new Error('Insufficient Safe Vault balance.');
+          nextVault = round2(wData.vaultBalance - amt);
+          nextAvail = round2(wData.availableBalance + amt);
         }
 
-        tx.update(userRef, {
-          balance: nextMain,
-          vaultBalance: nextVault,
-          updatedAt: now,
-        });
+        const totalBefore = wData.totalBalance;
+        const totalAfter = round2(nextAvail + wData.lockedBalance + nextVault);
 
-        const txId = `tx_vault_${Date.now()}_${uData.uid.slice(0, 6)}`;
-        tx.set(doc(db, 'transactions', txId), {
-          id: txId,
-          uid: uData.uid,
-          numericUid: uData.numericUid,
-          country: uData.country,
-          currency: uData.currency,
-          type: vaultDirection === 'in' ? 'vault_in' : 'vault_out',
-          amount: vaultDirection === 'in' ? -amt : amt,
-          balanceAfter: nextMain,
-          title: vaultDirection === 'in' ? 'Transfer to Safe Vault' : 'Withdraw from Safe Vault',
-          createdAt: now,
+        if (wSnap.exists()) {
+          tx.update(walletRef, {
+            availableBalance: nextAvail,
+            vaultBalance: nextVault,
+            totalBalance: totalAfter,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          throw new Error('Wallet account not initialized.');
+        }
+
+        const txRef = doc(collection(db, 'transactions'));
+        tx.set(txRef, {
+          userId: user.uid,
+          type: vaultDirection === 'in' ? 'VAULT_IN' : 'VAULT_OUT',
+          direction: vaultDirection === 'in' ? 'DEBIT' : 'CREDIT',
+          amount: amt,
+          balanceBefore: totalBefore,
+          balanceAfter: totalAfter,
+          referenceId: user.uid,
+          note: vaultDirection === 'in' ? 'Transfer to Safe Vault' : 'Withdraw from Safe Vault',
+          createdAt: serverTimestamp(),
         });
       });
 
@@ -279,15 +350,15 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
               ? 'Claimed Today'
               : dailyBusy
                 ? 'Claiming...'
-                : `Claim ${formatCurrency(baseReward + nextDayIndex * streakInc, user.country)}`}
+                : `Claim ${formatCurrency(baseReward + (nextStreakPreview - 1) * streakInc, user.country)}`}
           </button>
         </div>
 
         <div className="mt-5 grid grid-cols-7 gap-2">
           {Array.from({ length: 7 }, (_, i) => {
             const dayAmt = baseReward + i * streakInc;
-            const completed = i < (currentStreak % 7 === 0 && alreadyClaimedToday ? 7 : currentStreak % 7);
-            const isTodayTarget = !alreadyClaimedToday && i === nextDayIndex;
+            const completed = i < completedCount;
+            const isTodayTarget = !alreadyClaimedToday && i === nextStreakPreview - 1;
             return (
               <div
                 key={i}
@@ -326,7 +397,7 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
             </div>
             <div>
               <h3 className="text-base font-extrabold text-slate-900">{t.giftCode}</h3>
-              <p className="text-xs text-slate-500">Redeem 20-character gift codes for instant bonus</p>
+              <p className="text-xs text-slate-500">Redeem gift codes for instant wallet bonus</p>
             </div>
           </div>
 
