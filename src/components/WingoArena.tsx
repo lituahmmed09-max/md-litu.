@@ -8,9 +8,9 @@ import {
   serverTimestamp,
   where,
 } from 'firebase/firestore';
-import { ChevronLeft, ChevronRight, Clock, Lock, Trophy, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Copy, Lock, Minus, Plus, Trophy, X } from 'lucide-react';
 import { auth, db } from '../lib/firebase';
-import { formatCurrency, formatLocalTime, normalizeUserProfile, round2, VIP_THRESHOLDS } from '../lib/constants';
+import { formatCurrency, getTimezone, normalizeUserProfile, round2, VIP_THRESHOLDS } from '../lib/constants';
 import {
   normalizeBet,
   normalizeGameResult,
@@ -28,6 +28,7 @@ import {
 import { getTranslations } from '../lib/i18n';
 import type {
   BetOrder,
+  CountryCode,
   GameResultDoc,
   LanguageCode,
   PlatformGlobalConfig,
@@ -46,8 +47,56 @@ interface WingoArenaProps {
   onChangeInterval: (interval: WingoInterval) => void;
 }
 
-const STAKE_CHIPS = [10, 50, 100, 500, 1000, 5000];
+const STAKE_CHIPS = [1, 10, 100, 1000];
 const MULTIPLIERS = [1, 5, 10, 20, 50, 100];
+
+function formatCurrency2(amount: number | undefined | null, country: CountryCode): string {
+  const safeAmt = Number(amount || 0);
+  const sym = country === 'IN' ? '₹' : '৳';
+  return `${sym}${safeAmt.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function formatOrderDateTime(iso: unknown, country: CountryCode): string {
+  try {
+    const d = iso instanceof Date ? iso : new Date(String(iso || ''));
+    const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: getTimezone(country === 'IN' ? 'IN' : 'BD'),
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(valid);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+    return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`;
+  } catch {
+    return String(iso || '');
+  }
+}
+
+function formatSelectionDisplay(selection: string): string {
+  const s = String(selection || '').trim().toUpperCase();
+  if (s === 'BIG') return 'Big';
+  if (s === 'SMALL') return 'Small';
+  if (s === 'GREEN') return 'Green';
+  if (s === 'RED') return 'Red';
+  if (s === 'VIOLET') return 'Violet';
+  return s;
+}
+
+function buildOrderNumber(bet: BetOrder): string {
+  const cleanId = String(bet.id || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  if (cleanId.startsWith('WG') && cleanId.length >= 12) return cleanId;
+  const periodTail = String(bet.periodId || '').slice(-8);
+  const suffix = cleanId.slice(0, 8).padEnd(8, '0');
+  return `WG${periodTail}${suffix}`;
+}
 
 export const WingoArena: React.FC<WingoArenaProps> = ({
   user,
@@ -64,13 +113,17 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   const [historyTab, setHistoryTab] = useState<'game' | 'chart' | 'my'>('game');
   const [gameHistoryPage, setGameHistoryPage] = useState(1);
   const [myHistoryPage, setMyHistoryPage] = useState(1);
+  const [expandedBetId, setExpandedBetId] = useState<string | null>(null);
+  const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
+  const [presaleRulesOpen, setPresaleRulesOpen] = useState(false);
 
   // Trade slip state
   const [slipOpen, setSlipOpen] = useState(false);
   const [slipBetType, setSlipBetType] = useState<'COLOR' | 'SIZE' | 'NUMBER'>('COLOR');
   const [slipSelection, setSlipSelection] = useState<string>('GREEN');
-  const [stakeAmount, setStakeAmount] = useState<string>('100');
-  const [multiplier, setMultiplier] = useState<number>(1);
+  const [stakeAmount, setStakeAmount] = useState<string>('1');
+  const [multiplierInput, setMultiplierInput] = useState<string>('1');
+  const [agreedPresale, setAgreedPresale] = useState<boolean>(true);
   const [placingBet, setPlacingBet] = useState(false);
   const [tradeFeedback, setTradeFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
 
@@ -395,11 +448,18 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     setTradeFeedback(null);
     setSlipBetType(betType);
     setSlipSelection(selection);
+    setAgreedPresale(true);
     setSlipOpen(true);
   };
 
+  const handleRandomBet = () => {
+    if (isBettingLocked) return;
+    const randomNum = Math.floor(Math.random() * 10);
+    openSlip('NUMBER', String(randomNum));
+  };
+
   const parsedStake = round2(Math.max(0, Number(stakeAmount) || 0));
-  const multInt = Math.max(1, Math.trunc(multiplier));
+  const multInt = Math.max(1, Math.trunc(Number(multiplierInput) || 1));
   const totalBetCost = round2(parsedStake * multInt);
 
   const activeSlipPayoutRate = useMemo(() => {
@@ -418,8 +478,12 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
       setTradeFeedback({ type: 'error', text: t.betLocked });
       return;
     }
+    if (!agreedPresale) {
+      setTradeFeedback({ type: 'error', text: 'Please agree to the Pre-sale rules first.' });
+      return;
+    }
     if (parsedStake <= 0 || totalBetCost <= 0 || multInt < 1) {
-      setTradeFeedback({ type: 'error', text: 'Enter a valid stake amount.' });
+      setTradeFeedback({ type: 'error', text: 'Enter a valid stake amount and quantity.' });
       return;
     }
     if (user.status === 'suspended') {
@@ -550,7 +614,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         });
       });
 
-      setMultiplier(1);
+      setMultiplierInput('1');
       setSlipOpen(false);
       setTradeFeedback({ type: 'success', text: `Trade placed on ${slipSelection} for ${targetPeriodId}` });
     } catch (err) {
@@ -605,6 +669,63 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     if (n === 5) return 'bg-gradient-to-br from-[#16A34A] to-[#7C3AED] text-white';
     if (n % 2 === 1) return 'bg-[#16A34A] text-white';
     return 'bg-[#DC2626] text-white';
+  };
+
+  const getSelectionBadgeClass = (bet: BetOrder) => {
+    const sel = String(bet.selection || '').toUpperCase();
+    if (sel === 'BIG') return 'bg-[#FB923C] text-white';
+    if (sel === 'SMALL') return 'bg-[#60A5FA] text-white';
+    if (sel === 'GREEN') return 'bg-[#16A34A] text-white';
+    if (sel === 'RED') return 'bg-[#DC2626] text-white';
+    if (sel === 'VIOLET') return 'bg-[#7C3AED] text-white';
+    const num = Number(sel);
+    if (Number.isInteger(num) && num >= 0 && num <= 9) return numberBallClass(num);
+    return 'bg-slate-800 text-white';
+  };
+
+  const getSlipTheme = () => {
+    if (slipBetType === 'SIZE') {
+      return slipSelection === 'BIG'
+        ? { header: 'from-[#FFA726] to-[#F59E0B]', accentBg: 'bg-[#F59E0B] hover:bg-[#D97706]', accentText: 'text-[#F59E0B]', hex: '#F59E0B' }
+        : { header: 'from-[#60A5FA] to-[#3B82F6]', accentBg: 'bg-[#3B82F6] hover:bg-[#2563EB]', accentText: 'text-[#3B82F6]', hex: '#3B82F6' };
+    }
+    if (slipBetType === 'COLOR') {
+      if (slipSelection === 'GREEN') {
+        return { header: 'from-[#22C55E] to-[#16A34A]', accentBg: 'bg-[#16A34A] hover:bg-[#15803D]', accentText: 'text-[#16A34A]', hex: '#16A34A' };
+      }
+      if (slipSelection === 'VIOLET') {
+        return { header: 'from-[#8B5CF6] to-[#7C3AED]', accentBg: 'bg-[#7C3AED] hover:bg-[#6D28D9]', accentText: 'text-[#7C3AED]', hex: '#7C3AED' };
+      }
+      return { header: 'from-[#EF4444] to-[#DC2626]', accentBg: 'bg-[#DC2626] hover:bg-[#B91C1C]', accentText: 'text-[#DC2626]', hex: '#DC2626' };
+    }
+    const n = Number(slipSelection);
+    if (n === 0 || n === 5) {
+      return { header: 'from-[#8B5CF6] to-[#7C3AED]', accentBg: 'bg-[#7C3AED] hover:bg-[#6D28D9]', accentText: 'text-[#7C3AED]', hex: '#7C3AED' };
+    }
+    if (n % 2 === 1) {
+      return { header: 'from-[#22C55E] to-[#16A34A]', accentBg: 'bg-[#16A34A] hover:bg-[#15803D]', accentText: 'text-[#16A34A]', hex: '#16A34A' };
+    }
+    return { header: 'from-[#EF4444] to-[#DC2626]', accentBg: 'bg-[#DC2626] hover:bg-[#B91C1C]', accentText: 'text-[#DC2626]', hex: '#DC2626' };
+  };
+
+  const slipTheme = getSlipTheme();
+  const slipMarketTitle =
+    activeInterval === '30s'
+      ? 'Wingo 30 Seconds'
+      : activeInterval === '1m'
+        ? 'Wingo 1 Minute'
+        : activeInterval === '3m'
+          ? 'Wingo 3 Minutes'
+          : 'Wingo 5 Minutes';
+
+  const copyOrderNumber = async (betId: string, orderNo: string) => {
+    try {
+      await navigator.clipboard.writeText(orderNo);
+      setCopiedOrderId(betId);
+      window.setTimeout(() => setCopiedOrderId((prev) => (prev === betId ? null : prev)), 1500);
+    } catch {
+      // ignore
+    }
   };
 
   return (
@@ -755,28 +876,56 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             ))}
           </div>
 
-          {/* BIG / SMALL Buttons */}
-          <div className="mt-4 grid grid-cols-2 gap-3">
+          {/* Quick Random & Multiplier Bar */}
+          <div className="mt-4 flex items-center gap-1.5 overflow-x-auto pb-1">
+            <button
+              type="button"
+              onClick={handleRandomBet}
+              className="px-2.5 h-8 rounded-lg border border-red-400 text-red-500 hover:bg-red-50 text-xs font-bold shrink-0 transition-colors"
+            >
+              Random
+            </button>
+            {MULTIPLIERS.map((m) => {
+              const active = multInt === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setMultiplierInput(String(m))}
+                  className={`px-2.5 h-8 rounded-lg text-xs font-mono font-bold shrink-0 transition-colors ${
+                    active
+                      ? 'bg-[#16A34A] text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  X{m}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* BIG / SMALL Split Pill Buttons */}
+          <div className="mt-3 grid grid-cols-2 overflow-hidden rounded-full shadow-xs">
             <button
               type="button"
               onClick={() => openSlip('SIZE', 'BIG')}
-              className="h-12 rounded-xl bg-[#EAB308] hover:bg-[#CA8A04] text-slate-950 font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
+              className="h-12 bg-[#FB923C] hover:bg-[#F97316] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
             >
-              {t.big.toUpperCase()}
+              {t.big}
             </button>
             <button
               type="button"
               onClick={() => openSlip('SIZE', 'SMALL')}
-              className="h-12 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
+              className="h-12 bg-[#60A5FA] hover:bg-[#3B82F6] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
             >
-              {t.small.toUpperCase()}
+              {t.small}
             </button>
           </div>
         </div>
 
         {/* Right: History & Chart */}
         <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 overflow-hidden">
-          <div className="grid grid-cols-3 border-b border-slate-100 bg-slate-50/70 p-1.5 gap-1.5">
+          <div className="grid grid-cols-3 bg-slate-50/70 p-2 gap-2">
             {(['game', 'chart', 'my'] as const).map((tabKey) => (
               <button
                 key={tabKey}
@@ -784,8 +933,8 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 onClick={() => setHistoryTab(tabKey)}
                 className={`py-2.5 text-xs sm:text-sm font-bold rounded-xl transition-all whitespace-nowrap ${
                   historyTab === tabKey
-                    ? 'bg-white text-slate-900 shadow-xs border border-slate-200/70'
-                    : 'text-slate-500 hover:text-slate-900'
+                    ? 'bg-[#FACC15] text-slate-950 shadow-xs'
+                    : 'bg-white text-slate-600 border border-slate-200/70 hover:text-slate-900'
                 }`}
               >
                 {tabKey === 'game' ? t.gameHistory : tabKey === 'chart' ? t.chart : t.myHistory}
@@ -796,14 +945,14 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
           <div className="p-4 sm:p-5">
             {historyTab === 'game' && (
               <div>
-                <div className="overflow-x-auto">
+                <div className="overflow-x-auto rounded-2xl border border-slate-100">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-slate-100 text-xs font-semibold text-slate-500">
-                        <th className="py-2.5 pr-3">{t.period}</th>
-                        <th className="py-2.5 px-3 text-center">Number</th>
-                        <th className="py-2.5 px-3 text-center">Big / Small</th>
-                        <th className="py-2.5 pl-3 text-right">Color</th>
+                      <tr className="bg-[#D99B00] text-white text-xs font-bold">
+                        <th className="py-3 px-3.5">{t.period}</th>
+                        <th className="py-3 px-3 text-center">Number</th>
+                        <th className="py-3 px-3 text-center">Big Small</th>
+                        <th className="py-3 px-3.5 text-right">Color</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-sm">
@@ -918,54 +1067,245 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
             {historyTab === 'my' && (
               <div>
-                <div className="divide-y divide-slate-100">
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-sm font-extrabold text-slate-900">{t.myHistory}</h4>
+                  {pagedMyBets.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const firstId = pagedMyBets[0]?.id;
+                        if (!firstId) return;
+                        setExpandedBetId((prev) =>
+                          prev === firstId || prev === null ? '__none__' : firstId
+                        );
+                      }}
+                      className="px-3 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1"
+                    >
+                      <span>Detail</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-3">
                   {pagedMyBets.length === 0 ? (
                     <p className="py-8 text-center text-xs text-slate-400">No trades placed yet.</p>
                   ) : (
-                    pagedMyBets.map((b) => (
-                      <div key={b.id} className="py-3 flex items-center justify-between gap-3">
-                        <div>
-                          <div className="flex items-center gap-2 text-xs">
-                            <span className="font-mono tabular-nums font-bold text-slate-900">
-                              {b.periodId}
-                            </span>
-                            <span className="text-slate-400">·</span>
-                            <span className="font-semibold text-slate-700">
-                              {b.interval.toUpperCase()}
-                            </span>
-                            <span className="text-slate-400">·</span>
-                            <span className="font-bold text-slate-900">{b.selection}</span>
-                          </div>
-                          <div className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
-                            {formatLocalTime(b.createdAt, user.country)}
-                            {b.resultNumber !== undefined && ` · Result: ${b.resultNumber} (${b.resultSize})`}
-                          </div>
-                        </div>
+                    pagedMyBets.map((b, idx) => {
+                      const isExpanded =
+                        expandedBetId === b.id || (expandedBetId === null && idx === 0);
+                      const orderNo = buildOrderNumber(b);
+                      const orderTime = formatOrderDateTime(b.createdAt, b.country);
+                      const statusLabel =
+                        b.status === 'WON' ? 'Win' : b.status === 'LOST' ? 'Lose' : 'Pending';
+                      const winLoseDisplay =
+                        b.status === 'WON'
+                          ? `+${formatCurrency2(b.grossPayout || b.payout, b.country)}`
+                          : b.status === 'LOST'
+                            ? `-${formatCurrency2(b.stakeAmount || b.amount, b.country)}`
+                            : formatCurrency2(b.stakeAmount || b.amount, b.country);
+                      const taxAmount = round2(b.fee || (b.stakeAmount || b.amount) * 0.02);
+                      const afterTaxAmount = round2(
+                        b.contractAmount || (b.stakeAmount || b.amount) - taxAmount
+                      );
+                      const resColors =
+                        b.resultColors ||
+                        (b.winningColor ? colorResultToDots(b.winningColor) : undefined);
 
-                        <div className="text-right shrink-0">
-                          <div
-                            className={`text-xs font-bold font-mono tabular-nums ${
-                              b.status === 'WON'
-                                ? 'text-[#16A34A]'
-                                : b.status === 'LOST'
-                                  ? 'text-[#DC2626]'
-                                  : 'text-amber-600'
-                            }`}
+                      return (
+                        <div
+                          key={b.id}
+                          className="rounded-2xl border border-slate-200/80 bg-white overflow-hidden"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedBetId((prev) =>
+                                prev === b.id || (prev === null && idx === 0) ? '__none__' : b.id
+                              )
+                            }
+                            className="w-full p-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50/60 transition-colors"
                           >
-                            {b.status === 'WON'
-                              ? `+${formatCurrency(b.payout, b.country)}`
-                              : b.status === 'LOST'
-                                ? `-${formatCurrency(b.amount, b.country)}`
-                                : b.resultNumber !== undefined
-                                  ? `Preview ${b.resultNumber}`
-                                  : 'Pending'}
-                          </div>
-                          <div className="text-[11px] text-slate-400 font-mono tabular-nums">
-                            Stake {formatCurrency(b.amount, b.country)}
-                          </div>
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span
+                                className={`w-10 h-10 rounded-xl font-bold text-xs flex items-center justify-center shrink-0 ${getSelectionBadgeClass(
+                                  b
+                                )}`}
+                              >
+                                {formatSelectionDisplay(b.selection)}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900 font-mono tabular-nums">
+                                  <span className="truncate">{b.periodId}</span>
+                                  {isExpanded ? (
+                                    <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+                                  ) : (
+                                    <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
+                                  {orderTime}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="text-right shrink-0 space-y-1">
+                              <div>
+                                <span
+                                  className={`inline-block px-3 py-0.5 rounded-md border text-[11px] font-bold ${
+                                    b.status === 'WON'
+                                      ? 'border-[#16A34A] text-[#16A34A] bg-emerald-50/40'
+                                      : b.status === 'LOST'
+                                        ? 'border-[#DC2626] text-[#DC2626] bg-red-50/40'
+                                        : 'border-amber-500 text-amber-600 bg-amber-50/40'
+                                  }`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              </div>
+                              <div
+                                className={`text-sm font-extrabold font-mono tabular-nums ${
+                                  b.status === 'WON'
+                                    ? 'text-[#16A34A]'
+                                    : b.status === 'LOST'
+                                      ? 'text-[#DC2626]'
+                                      : 'text-amber-600'
+                                }`}
+                              >
+                                {winLoseDisplay}
+                              </div>
+                            </div>
+                          </button>
+
+                          {isExpanded && (
+                            <div className="px-3.5 pb-3.5 pt-1 border-t border-slate-100 space-y-1.5">
+                              <div className="text-sm font-bold text-slate-900 py-1">Details</div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Order number</span>
+                                <button
+                                  type="button"
+                                  onClick={() => copyOrderNumber(b.id, orderNo)}
+                                  className="inline-flex items-center gap-1.5 font-mono text-slate-800 font-semibold hover:text-slate-950"
+                                >
+                                  <span>{orderNo}</span>
+                                  {copiedOrderId === b.id ? (
+                                    <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                </button>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Period</span>
+                                <span className="font-mono text-slate-800">{b.periodId}</span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Purchase amount</span>
+                                <span className="font-mono text-slate-800">
+                                  {formatCurrency2(b.stakeAmount || b.amount, b.country)}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Quantity</span>
+                                <span className="font-mono text-slate-800">{b.multiplier}</span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Amount after tax</span>
+                                <span className="font-mono text-[#DC2626]">
+                                  {formatCurrency2(afterTaxAmount, b.country)}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Tax</span>
+                                <span className="font-mono text-slate-800">
+                                  {formatCurrency2(taxAmount, b.country)}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Result</span>
+                                {b.resultNumber !== undefined ? (
+                                  <span className="flex items-center gap-1.5 font-semibold">
+                                    <span className="font-mono text-slate-900">{b.resultNumber}</span>
+                                    {resColors?.map((c) => (
+                                      <span
+                                        key={c}
+                                        className={
+                                          c === 'GREEN'
+                                            ? 'text-[#16A34A]'
+                                            : c === 'RED'
+                                              ? 'text-[#DC2626]'
+                                              : 'text-[#7C3AED]'
+                                        }
+                                      >
+                                        {c === 'GREEN' ? 'Green' : c === 'RED' ? 'Red' : 'Violet'}
+                                      </span>
+                                    ))}
+                                    <span
+                                      className={
+                                        b.resultSize === 'BIG' ? 'text-[#FB923C]' : 'text-[#3B82F6]'
+                                      }
+                                    >
+                                      {b.resultSize === 'BIG' ? 'Big' : 'Small'}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-amber-600 font-semibold">Pending</span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Select</span>
+                                <span className="font-semibold text-slate-800">
+                                  {formatSelectionDisplay(b.selection)}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Status</span>
+                                <span
+                                  className={`font-bold ${
+                                    b.status === 'WON'
+                                      ? 'text-[#16A34A]'
+                                      : b.status === 'LOST'
+                                        ? 'text-[#DC2626]'
+                                        : 'text-amber-600'
+                                  }`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Win/lose</span>
+                                <span
+                                  className={`font-mono font-bold ${
+                                    b.status === 'WON'
+                                      ? 'text-[#16A34A]'
+                                      : b.status === 'LOST'
+                                        ? 'text-[#DC2626]'
+                                        : 'text-amber-600'
+                                  }`}
+                                >
+                                  {b.status === 'PENDING' ? 'Pending' : winLoseDisplay}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 bg-slate-50/90 rounded-lg px-3 py-2 text-xs">
+                                <span className="text-slate-500">Order time</span>
+                                <span className="font-mono text-slate-700">{orderTime}</span>
+                              </div>
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
@@ -1000,110 +1340,222 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         </div>
       </div>
 
-      {/* Trade Slip Modal */}
+      {/* Trade Slip Bottom Sheet (1:1 Android WinGo Slip) */}
       {slipOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <form
             onSubmit={handlePlaceTrade}
-            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl border border-slate-200 p-6 shadow-xl space-y-5"
+            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden"
           >
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900">
-                  WinGo {activeInterval.toUpperCase()} · Select {slipSelection}
-                </h3>
-                <p className="text-xs text-slate-500 font-mono">Period {periodInfo.periodId}</p>
+            {/* Dynamic Colored Header + Pointer Wedge */}
+            <div className="relative pb-4 bg-white">
+              <div className={`bg-gradient-to-b ${slipTheme.header} px-5 pt-4 pb-6 text-center text-white`}>
+                <div className="text-base font-extrabold tracking-tight">{slipMarketTitle}</div>
+                <div className="mt-2.5 bg-white text-slate-900 rounded-xl py-2 px-4 text-sm font-bold shadow-xs">
+                  Select {formatSelectionDisplay(slipSelection)}
+                </div>
               </div>
+              <div
+                className="mx-auto w-0 h-0"
+                style={{
+                  borderLeft: '24px solid transparent',
+                  borderRight: '24px solid transparent',
+                  borderTop: `14px solid ${slipTheme.hex}`,
+                }}
+              />
+            </div>
+
+            <div className="px-5 pb-5 space-y-4">
+              {/* Balance / Custom Unlimited Stake Amount */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-bold text-slate-800">Balance</span>
+                  <div className="flex items-center gap-1.5">
+                    {STAKE_CHIPS.map((chip) => {
+                      const active = Number(stakeAmount) === chip;
+                      return (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => setStakeAmount(String(chip))}
+                          className={`min-w-[40px] px-2.5 h-8 rounded-lg text-xs font-mono font-bold transition-colors ${
+                            active
+                              ? `${slipTheme.accentBg} text-white`
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500">
+                    Custom amount ({user.country === 'IN' ? '₹' : '৳'}) · Wallet:{' '}
+                    <span className="font-mono font-bold text-slate-700">
+                      {formatCurrency2(user.balance, user.country)}
+                    </span>
+                  </span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="any"
+                    required
+                    value={stakeAmount}
+                    onChange={(e) => setStakeAmount(e.target.value)}
+                    placeholder="Any amount"
+                    className="w-36 h-9 px-3 rounded-xl border border-slate-200 bg-slate-50 text-right text-sm font-mono font-bold text-slate-900 focus:border-[#F59E0B] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Quantity +/- & Editable Input */}
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm font-bold text-slate-800">Quantity</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMultiplierInput(String(Math.max(1, multInt - 1)))}
+                    className={`w-9 h-9 rounded-lg ${slipTheme.accentBg} text-white flex items-center justify-center transition-colors`}
+                    aria-label="Decrease quantity"
+                  >
+                    <Minus className="w-4 h-4" />
+                  </button>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    required
+                    value={multiplierInput}
+                    onChange={(e) => setMultiplierInput(e.target.value)}
+                    className="w-24 h-9 px-2 rounded-lg bg-slate-100 text-center text-sm font-mono font-bold text-slate-900 focus:bg-white focus:ring-1 focus:ring-slate-300 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setMultiplierInput(String(multInt + 1))}
+                    className={`w-9 h-9 rounded-lg ${slipTheme.accentBg} text-white flex items-center justify-center transition-colors`}
+                    aria-label="Increase quantity"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Multiplier Chips */}
+              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                {MULTIPLIERS.map((m) => {
+                  const active = multInt === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setMultiplierInput(String(m))}
+                      className={`px-2.5 h-8 rounded-lg text-xs font-mono font-bold transition-colors ${
+                        active
+                          ? `${slipTheme.accentBg} text-white`
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      X{m}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Agreement + Pre-sale rules */}
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setAgreedPresale((v) => !v)}
+                  className={`w-5 h-5 rounded-full flex items-center justify-center border transition-colors ${
+                    agreedPresale
+                      ? 'bg-[#FACC15] border-[#EAB308] text-white'
+                      : 'bg-white border-slate-300 text-transparent'
+                  }`}
+                  aria-label="Agree to pre-sale rules"
+                >
+                  <Check className="w-3.5 h-3.5 stroke-[3]" />
+                </button>
+                <span className="text-xs text-slate-600">I agree</span>
+                <button
+                  type="button"
+                  onClick={() => setPresaleRulesOpen(true)}
+                  className="text-xs font-semibold text-[#DC2626] hover:underline"
+                >
+                  《Pre-sale rules》
+                </button>
+              </div>
+
+              {tradeFeedback?.type === 'error' && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs font-semibold text-red-700">
+                  {tradeFeedback.text}
+                </div>
+              )}
+            </div>
+
+            {/* Bottom Split Bar: Cancel | Total amount */}
+            <div className="grid grid-cols-12 h-12 border-t border-slate-100">
               <button
                 type="button"
                 onClick={() => setSlipOpen(false)}
-                className="w-9 h-9 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600 hover:text-slate-900"
+                className="col-span-4 bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-bold transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={placingBet || isBettingLocked}
+                className={`col-span-8 ${slipTheme.accentBg} text-white text-sm font-extrabold transition-colors disabled:opacity-50`}
+              >
+                {placingBet
+                  ? 'Placing Trade...'
+                  : `Total amount ${formatCurrency2(totalBetCost, user.country)}`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Pre-sale Rules Modal */}
+      {presaleRulesOpen && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-900">《Pre-sale rules》</h3>
+              <button
+                type="button"
+                onClick={() => setPresaleRulesOpen(false)}
+                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Stake Amount ({user.currency})
-              </label>
-              <input
-                type="number"
-                min="1"
-                step="any"
-                required
-                value={stakeAmount}
-                onChange={(e) => setStakeAmount(e.target.value)}
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono font-bold text-slate-900 focus:border-[#EAB308] focus:outline-none"
-              />
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {STAKE_CHIPS.map((chip) => (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() => setStakeAmount(String(chip))}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition-colors ${
-                      Number(stakeAmount) === chip
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {formatCurrency(chip, user.country)}
-                  </button>
-                ))}
-              </div>
+            <div className="text-xs text-slate-600 space-y-2 leading-relaxed">
+              <p>
+                1. A 2% platform service fee applies on trade contracts (e.g., for a{' '}
+                {formatCurrency2(100, user.country)} purchase, tax is {formatCurrency2(2, user.country)} and
+                amount after tax is {formatCurrency2(98, user.country)}).
+              </p>
+              <p>
+                2. Betting locks 5 seconds before each round ends. Results are settled automatically via
+                synchronized round outcomes.
+              </p>
+              <p>
+                3. Winnings are credited automatically to your available wallet balance upon round completion.
+              </p>
             </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">Multiplier</label>
-              <div className="grid grid-cols-6 gap-1.5">
-                {MULTIPLIERS.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setMultiplier(m)}
-                    className={`h-9 rounded-lg text-xs font-mono font-bold transition-colors ${
-                      multiplier === m
-                        ? 'bg-[#EAB308] text-slate-950'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    x{m}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="rounded-2xl bg-slate-50 border border-slate-100 p-3.5 space-y-1.5 text-xs">
-              <div className="flex justify-between text-slate-600">
-                <span>Total Stake</span>
-                <span className="font-mono font-bold text-slate-900">
-                  {formatCurrency(totalBetCost, user.country)}
-                </span>
-              </div>
-              <div className="flex justify-between text-slate-500">
-                <span>Payout Multiplier</span>
-                <span className="font-mono font-semibold">{activeSlipPayoutRate}x</span>
-              </div>
-              <div className="flex justify-between text-slate-700 font-semibold">
-                <span>Potential Gross Payout</span>
-                <span className="font-mono text-[#16A34A]">
-                  {formatCurrency(previewPotentialGrossPayout, user.country)}
-                </span>
-              </div>
-            </div>
-
             <button
-              type="submit"
-              disabled={placingBet || isBettingLocked}
-              className="w-full h-12 rounded-xl font-bold text-sm text-slate-950 shadow-sm hover:brightness-95 disabled:opacity-50"
-              style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
+              type="button"
+              onClick={() => {
+                setAgreedPresale(true);
+                setPresaleRulesOpen(false);
+              }}
+              className="w-full h-10 rounded-xl bg-slate-900 text-white text-xs font-bold"
             >
-              {placingBet
-                ? 'Placing Trade...'
-                : `${t.placeTrade} · ${formatCurrency(totalBetCost, user.country)}`}
+              I Understand
             </button>
-          </form>
+          </div>
         </div>
       )}
 
