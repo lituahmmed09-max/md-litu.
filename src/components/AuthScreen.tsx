@@ -143,55 +143,68 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
       }
 
       const cred = await signInWithEmailAndPassword(auth, email, loginPassword);
-      const [userSnap, walletSnap] = await Promise.all([
-        getDoc(doc(db, 'users', cred.user.uid)),
-        getDoc(doc(db, 'wallets', cred.user.uid)),
-      ]);
-
-      if (!userSnap.exists()) {
-        const isOwnerUser = email === OWNER_EMAIL.toLowerCase();
-        const numericUid = generateNumericUid();
-        const ownCode = generateUserInviteCode();
-        await setDoc(doc(db, 'users', cred.user.uid), {
-          userId: cred.user.uid,
-          uid: cred.user.uid,
-          rwinId: numericUid,
-          numericUid,
-          email,
-          nickname: email.split('@')[0].slice(0, 20) || 'Player',
-          avatarUrl: AVATAR_PRESETS[0].url,
-          country,
-          currency: country === 'BD' ? 'BDT' : 'INR',
-          language,
-          role: isOwnerUser ? 'SUPER_ADMIN' : 'user',
-          status: 'active',
-          referralCode: ownCode,
-          inviteCode: ownCode,
-          vipLevel: 0,
-          checkInStreak: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      if (!walletSnap.exists()) {
-        await setDoc(doc(db, 'wallets', cred.user.uid), {
-          userId: cred.user.uid,
-          availableBalance: 0,
-          lockedBalance: 0,
-          vaultBalance: 0,
-          totalBalance: 0,
-          totalDeposit: 0,
-          totalWithdrawal: 0,
-          totalProfit: 0,
-          withdrawTurnoverRequired: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      await ensureOwnerAdminRecord(cred.user.uid, email);
       onAuthComplete();
+
+      // Non-blocking background initialization only if user/wallet docs are actually missing
+      void (async () => {
+        try {
+          const [userSnap, walletSnap] = await Promise.all([
+            getDoc(doc(db, 'users', cred.user.uid)),
+            getDoc(doc(db, 'wallets', cred.user.uid)),
+          ]);
+          const writes: Promise<unknown>[] = [];
+          if (!userSnap.exists()) {
+            const isOwnerUser = email === OWNER_EMAIL.toLowerCase();
+            const numericUid = generateNumericUid();
+            const ownCode = generateUserInviteCode();
+            writes.push(
+              setDoc(doc(db, 'users', cred.user.uid), {
+                userId: cred.user.uid,
+                uid: cred.user.uid,
+                rwinId: numericUid,
+                numericUid,
+                email,
+                nickname: email.split('@')[0].slice(0, 20) || 'Player',
+                avatarUrl: AVATAR_PRESETS[0].url,
+                country,
+                currency: country === 'BD' ? 'BDT' : 'INR',
+                language,
+                role: isOwnerUser ? 'SUPER_ADMIN' : 'user',
+                status: 'active',
+                referralCode: ownCode,
+                inviteCode: ownCode,
+                vipLevel: 0,
+                checkInStreak: 0,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
+          if (!walletSnap.exists()) {
+            writes.push(
+              setDoc(doc(db, 'wallets', cred.user.uid), {
+                userId: cred.user.uid,
+                availableBalance: 0,
+                lockedBalance: 0,
+                vaultBalance: 0,
+                totalBalance: 0,
+                totalDeposit: 0,
+                totalWithdrawal: 0,
+                totalProfit: 0,
+                totalLoss: 0,
+                totalBetVolume: 0,
+                withdrawTurnoverRequired: 0,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
+          if (writes.length > 0) await Promise.all(writes);
+          await ensureOwnerAdminRecord(cred.user.uid, email);
+        } catch (bgErr) {
+          console.warn('Background login sync skipped:', bgErr);
+        }
+      })();
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/operation-not-allowed') {

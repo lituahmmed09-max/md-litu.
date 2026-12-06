@@ -483,11 +483,6 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             <Trophy className="w-4 h-4 text-[#D97706]" />
             <span>{t.winningInfo}</span>
           </h3>
-          {activeWinningFeed.length > 5 && (
-            <span className="text-[11px] font-mono font-semibold text-slate-400">
-              Live ({activeWinningFeed.length})
-            </span>
-          )}
         </div>
 
         <div className="space-y-2">

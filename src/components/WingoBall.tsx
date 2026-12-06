@@ -2,7 +2,7 @@ import React from 'react';
 
 interface WingoChipBallProps {
   number: number;
-  size?: 'md' | 'lg';
+  size?: 'xs' | 'md' | 'lg';
 }
 
 export const WingoChipBall: React.FC<WingoChipBallProps> = ({ number, size = 'lg' }) => {
@@ -19,42 +19,50 @@ export const WingoChipBall: React.FC<WingoChipBallProps> = ({ number, size = 'lg
 
   const middleRingBorder =
     n === 0
-      ? 'border-[#DC2626]'
+      ? 'border-[#EF4444]'
       : n === 5
         ? 'border-[#16A34A]'
         : n % 2 === 1
-          ? 'border-[#15803D]'
-          : 'border-[#B91C1C]';
+          ? 'border-[#16A34A]'
+          : 'border-[#EF4444]';
 
-  const outerDim = size === 'lg' ? 'w-12 h-12 sm:w-13 sm:h-13 p-[4px]' : 'w-9 h-9 p-[3px]';
-  const textClass = size === 'lg' ? 'text-xl' : 'text-sm';
+  const outerDim =
+    size === 'xs'
+      ? 'w-6 h-6 p-[2px]'
+      : size === 'md'
+        ? 'w-9 h-9 p-[3px]'
+        : 'w-12 h-12 sm:w-13 sm:h-13 p-[4px]';
+
+  const innerBorderWidth = size === 'xs' ? 'border' : 'border-2';
+  const textClass = size === 'xs' ? 'text-[11px]' : size === 'md' ? 'text-sm' : 'text-[22px]';
 
   return (
     <span
-      className={`relative inline-flex items-center justify-center rounded-full shadow-md select-none ${outerDim} ${outerChipClass}`}
+      className={`relative inline-flex items-center justify-center rounded-full shadow-[0_3px_6px_rgba(15,23,42,0.18)] select-none shrink-0 ${outerDim} ${outerChipClass}`}
     >
-      {/* Inner solid rim + crisp white face */}
+      {/* Subtle 3D glossy inner disc */}
       <span
-        className={`w-full h-full rounded-full bg-white border-2 ${middleRingBorder} flex items-center justify-center shadow-inner`}
+        className={`relative w-full h-full rounded-full bg-gradient-to-b from-white via-[#F8FAFC] to-[#E2E8F0] ${innerBorderWidth} ${middleRingBorder} flex items-center justify-center shadow-inner overflow-hidden`}
       >
+        <span className="pointer-events-none absolute inset-x-1 top-0.5 h-1/3 rounded-full bg-white/80 blur-[0.5px]" />
         {n === 0 ? (
           <span
-            className={`font-display font-black leading-none bg-gradient-to-br from-[#DC2626] via-[#B91C1C] to-[#7C3AED] bg-clip-text text-transparent ${textClass}`}
+            className={`relative font-display font-black leading-none bg-gradient-to-b from-[#EF4444] via-[#EF4444] to-[#A855F7] bg-clip-text text-transparent ${textClass}`}
           >
             0
           </span>
         ) : n === 5 ? (
           <span
-            className={`font-display font-black leading-none bg-gradient-to-br from-[#16A34A] via-[#059669] to-[#7C3AED] bg-clip-text text-transparent ${textClass}`}
+            className={`relative font-display font-black leading-none bg-gradient-to-b from-[#16A34A] via-[#16A34A] to-[#A855F7] bg-clip-text text-transparent ${textClass}`}
           >
             5
           </span>
         ) : n % 2 === 1 ? (
-          <span className={`font-display font-black leading-none text-[#16A34A] ${textClass}`}>
+          <span className={`relative font-display font-black leading-none text-[#16A34A] ${textClass}`}>
             {n}
           </span>
         ) : (
-          <span className={`font-display font-black leading-none text-[#DC2626] ${textClass}`}>
+          <span className={`relative font-display font-black leading-none text-[#EF4444] ${textClass}`}>
             {n}
           </span>
         )}
@@ -73,7 +81,7 @@ export const WingoResultDigit: React.FC<{ number: number; size?: 'sm' | 'md' }> 
   if (n === 0) {
     return (
       <span
-        className={`font-display font-black tabular-nums bg-gradient-to-r from-[#DC2626] to-[#7C3AED] bg-clip-text text-transparent ${sizeCls}`}
+        className={`font-display font-black tabular-nums bg-gradient-to-b from-[#EF4444] to-[#A855F7] bg-clip-text text-transparent ${sizeCls}`}
       >
         0
       </span>
@@ -82,7 +90,7 @@ export const WingoResultDigit: React.FC<{ number: number; size?: 'sm' | 'md' }> 
   if (n === 5) {
     return (
       <span
-        className={`font-display font-black tabular-nums bg-gradient-to-r from-[#16A34A] to-[#7C3AED] bg-clip-text text-transparent ${sizeCls}`}
+        className={`font-display font-black tabular-nums bg-gradient-to-b from-[#16A34A] to-[#A855F7] bg-clip-text text-transparent ${sizeCls}`}
       >
         5
       </span>
@@ -91,7 +99,7 @@ export const WingoResultDigit: React.FC<{ number: number; size?: 'sm' | 'md' }> 
   if (n % 2 === 1) {
     return <span className={`font-display font-black tabular-nums text-[#16A34A] ${sizeCls}`}>{n}</span>;
   }
-  return <span className={`font-display font-black tabular-nums text-[#DC2626] ${sizeCls}`}>{n}</span>;
+  return <span className={`font-display font-black tabular-nums text-[#EF4444] ${sizeCls}`}>{n}</span>;
 };
 
 export const WingoSmallBall: React.FC<{ number: number; active?: boolean }> = ({
@@ -101,7 +109,7 @@ export const WingoSmallBall: React.FC<{ number: number; active?: boolean }> = ({
   const n = Math.max(0, Math.min(9, Math.trunc(number)));
   if (!active) {
     return (
-      <span className="w-6 h-6 mx-auto rounded-full text-[11px] font-mono flex items-center justify-center text-slate-300 bg-white border border-slate-100">
+      <span className="relative z-10 w-[18px] h-[18px] sm:w-5 sm:h-5 mx-auto rounded-full text-[10px] font-mono font-medium flex items-center justify-center text-slate-400 bg-white border border-slate-300 select-none">
         {n}
       </span>
     );
@@ -109,16 +117,16 @@ export const WingoSmallBall: React.FC<{ number: number; active?: boolean }> = ({
 
   const bg =
     n === 0
-      ? 'bg-gradient-to-br from-[#DC2626] to-[#7C3AED] text-white'
+      ? 'bg-gradient-to-br from-[#EF4444] via-[#EF4444] to-[#A855F7] text-white'
       : n === 5
-        ? 'bg-gradient-to-br from-[#16A34A] to-[#7C3AED] text-white'
+        ? 'bg-gradient-to-br from-[#16A34A] via-[#16A34A] to-[#A855F7] text-white'
         : n % 2 === 1
           ? 'bg-[#16A34A] text-white'
-          : 'bg-[#DC2626] text-white';
+          : 'bg-[#EF4444] text-white';
 
   return (
     <span
-      className={`w-6 h-6 mx-auto rounded-full text-[11px] font-mono font-extrabold flex items-center justify-center shadow-xs ${bg}`}
+      className={`relative z-10 w-[18px] h-[18px] sm:w-5 sm:h-5 mx-auto rounded-full text-[10px] font-mono font-extrabold flex items-center justify-center shadow-xs select-none ${bg}`}
     >
       {n}
     </span>

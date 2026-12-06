@@ -13,6 +13,7 @@ import { WingoChipBall, WingoResultDigit, WingoSmallBall } from './WingoBall';
 import { auth, db } from '../lib/firebase';
 import { formatCurrency, getTimezone, normalizeUserProfile, round2, VIP_THRESHOLDS } from '../lib/constants';
 import {
+  getWingoPayoutRates,
   normalizeBet,
   normalizeGameResult,
   normalizeRoundOverride,
@@ -43,6 +44,7 @@ import type {
 interface WingoArenaProps {
   user: UserProfile;
   globalConfig: PlatformGlobalConfig;
+  gamesConfig?: Record<string, Record<string, unknown>>;
   language: LanguageCode;
   activeInterval: WingoInterval;
   onChangeInterval: (interval: WingoInterval) => void;
@@ -104,6 +106,7 @@ function buildOrderNumber(bet: BetOrder): string {
 export const WingoArena: React.FC<WingoArenaProps> = ({
   user,
   globalConfig,
+  gamesConfig,
   language,
   activeInterval,
   onChangeInterval,
@@ -117,6 +120,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   const [myBets, setMyBets] = useState<BetOrder[]>([]);
   const [historyTab, setHistoryTab] = useState<'game' | 'chart' | 'my'>('game');
   const [gameHistoryPage, setGameHistoryPage] = useState(1);
+  const [chartPage, setChartPage] = useState(1);
   const [myHistoryPage, setMyHistoryPage] = useState(1);
   const [expandedBetId, setExpandedBetId] = useState<string | null>(null);
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
@@ -156,8 +160,12 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   }, []);
 
   const periodInfo = useMemo(() => getWingoPeriodInfo(activeInterval, nowMs), [activeInterval, nowMs]);
+  const activeRates = useMemo(
+    () => getWingoPayoutRates(periodInfo.gameCode, gamesConfig, globalConfig.multipliers),
+    [gamesConfig, globalConfig.multipliers, periodInfo.gameCode]
+  );
   const isBettingLocked = periodInfo.remainingSec <= 5;
-  const isRevealWindow = periodInfo.remainingSec <= 3;
+  const isRevealWindow = activeRates.enabled && periodInfo.remainingSec <= 3;
 
   // Real-time listeners: roundOverrides, gameResults, and user's own bets
   useEffect(() => {
@@ -211,9 +219,17 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     return () => unsub();
   }, [user?.uid]);
 
-  // Deterministic 80 closed periods generated immediately + overlaid with real-time roundOverrides & gameResults
+  const activeSpec = getGameSpecByInterval(activeInterval);
+
+  // Anchor period timestamp so 500 rounds only recompute when period changes, not every 250ms tick
+  const periodAnchorMs = useMemo(
+    () => Math.floor(nowMs / (activeSpec.duration * 1000)) * activeSpec.duration * 1000 + 1000,
+    [activeSpec.duration, nowMs]
+  );
+
+  // Deterministic 500 closed periods (50 pages x 10 rows) overlaid with real-time roundOverrides & gameResults
   const gameHistoryRows: WingoRound[] = useMemo(() => {
-    const closedPeriods = getRecentClosedPeriods(activeInterval, 80, nowMs);
+    const closedPeriods = getRecentClosedPeriods(activeInterval, 500, periodAnchorMs);
     return closedPeriods.map((p) => {
       const resolved = resolveWingoOutcome(
         p.gameCode,
@@ -234,10 +250,10 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         colorResult: resolved.colorResult,
         source: resolved.source,
         proofHash: resolved.proofHash,
-        updatedAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(periodAnchorMs).toISOString(),
       };
     });
-  }, [activeInterval, nowMs, overridesMap, resultsMap]);
+  }, [activeInterval, overridesMap, periodAnchorMs, resultsMap]);
 
   // Active period preview when <= 3 seconds remaining
   const activePreviewRound: WingoRound = useMemo(() => {
@@ -316,24 +332,33 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
             const outcome = resolveWingoOutcome(bet.gameCode, bet.periodId, ovData, resData);
 
-            const m = globalConfig.multipliers;
+            const rates = getWingoPayoutRates(bet.gameCode, gamesConfig, globalConfig.multipliers);
             let winMultiplier = 0;
             const bType = bet.betType.toUpperCase();
+            const sel = String(bet.selection || '').trim().toUpperCase();
             if (bType === 'NUMBER') {
-              if (Number(bet.selection) === outcome.winningNumber) {
-                winMultiplier = m.number;
+              if (Number(sel) === outcome.winningNumber) {
+                winMultiplier = rates.numberPayoutRate;
               }
             } else if (bType === 'SIZE' || bType === 'BIG_SMALL') {
-              if (bet.selection === outcome.sizeResult) {
-                winMultiplier = bet.selection === 'BIG' ? m.big : m.small;
+              if (sel === outcome.sizeResult) {
+                winMultiplier = rates.bigSmallPayoutRate;
               }
             } else if (bType === 'COLOR') {
-              if (bet.selection === 'VIOLET' && outcome.colors.includes('VIOLET')) {
-                winMultiplier = m.violet;
-              } else if (bet.selection === 'GREEN' && outcome.colors.includes('GREEN')) {
-                winMultiplier = outcome.colors.includes('VIOLET') ? m.greenViolet : m.green;
-              } else if (bet.selection === 'RED' && outcome.colors.includes('RED')) {
-                winMultiplier = outcome.colors.includes('VIOLET') ? m.redViolet : m.red;
+              if (sel === 'VIOLET') {
+                winMultiplier = outcome.colors.includes('VIOLET') ? rates.violetPayoutRate : 0;
+              } else if (sel === 'GREEN') {
+                if (outcome.colorResult === 'GREEN') {
+                  winMultiplier = rates.colorPayoutRate;
+                } else if (outcome.colorResult === 'GREEN_VIOLET') {
+                  winMultiplier = rates.colorVioletSplitRate;
+                }
+              } else if (sel === 'RED') {
+                if (outcome.colorResult === 'RED') {
+                  winMultiplier = rates.colorPayoutRate;
+                } else if (outcome.colorResult === 'RED_VIOLET') {
+                  winMultiplier = rates.colorVioletSplitRate;
+                }
               }
             }
 
@@ -449,7 +474,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         }
       })();
     }
-  }, [activeInterval, globalConfig.multipliers, myBets, nowMs, overridesMap, resultsMap, user.uid]);
+  }, [activeInterval, gamesConfig, globalConfig.multipliers, myBets, nowMs, overridesMap, resultsMap, user.uid]);
 
   const openSlip = (betType: 'COLOR' | 'SIZE' | 'NUMBER', selection: string) => {
     if (isBettingLocked) return;
@@ -471,12 +496,11 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   const totalBetCost = round2(parsedStake * multInt);
 
   const activeSlipPayoutRate = useMemo(() => {
-    const m = globalConfig.multipliers;
-    if (slipBetType === 'NUMBER') return m.number;
-    if (slipBetType === 'SIZE') return slipSelection === 'BIG' ? m.big : m.small;
-    if (slipSelection === 'VIOLET') return m.violet;
-    return slipSelection === 'GREEN' ? m.green : m.red;
-  }, [globalConfig.multipliers, slipBetType, slipSelection]);
+    if (slipBetType === 'NUMBER') return activeRates.numberPayoutRate;
+    if (slipBetType === 'SIZE') return activeRates.bigSmallPayoutRate;
+    if (slipSelection === 'VIOLET') return activeRates.violetPayoutRate;
+    return activeRates.colorPayoutRate;
+  }, [activeRates, slipBetType, slipSelection]);
 
   const previewPotentialGrossPayout = round2(totalBetCost * activeSlipPayoutRate);
 
@@ -633,38 +657,119 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     }
   };
 
-  // Chart rows: include closing round preview when <= 3 seconds remaining
-  const chartRows = useMemo(() => {
+  // Shared rows for BOTH Game History and Chart: include closing round preview when <= 3 seconds remaining
+  const displayHistoryRows = useMemo(() => {
     if (isRevealWindow) {
-      return [activePreviewRound, ...gameHistoryRows.filter((r) => r.id !== activePreviewRound.id)].slice(0, 20);
+      return [activePreviewRound, ...gameHistoryRows.filter((r) => r.id !== activePreviewRound.id)].slice(0, 500);
     }
-    return gameHistoryRows.slice(0, 20);
+    return gameHistoryRows;
   }, [activePreviewRound, gameHistoryRows, isRevealWindow]);
 
-  // My History: preview closing round result at <= 3s
-  const filteredMyBets = useMemo(() => {
-    return myBets.map((b) => {
-      if (b.status === 'PENDING' && b.roundId === periodInfo.roundId && isRevealWindow) {
-        return {
-          ...b,
-          resultNumber: activePreviewRound.number,
-          resultSize: activePreviewRound.size,
-          resultColors: activePreviewRound.colors,
-        };
+  const chartRows = displayHistoryRows;
+
+  const totalChartPages = Math.max(1, Math.ceil(chartRows.length / 10));
+  const safeChartPage = Math.min(chartPage, totalChartPages);
+  const pagedChartRows = chartRows.slice((safeChartPage - 1) * 10, safeChartPage * 10);
+
+  // Statistic (last 100 periods) for digits 0..9
+  const chartStats = useMemo(() => {
+    const sample = chartRows.slice(0, 100);
+    const total = sample.length || 1;
+    const digits = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    return digits.map((d) => {
+      let firstIdx = -1;
+      let freq = 0;
+      let maxConsec = 0;
+      let curConsec = 0;
+      for (let i = 0; i < sample.length; i++) {
+        if (sample[i].number === d) {
+          if (firstIdx === -1) firstIdx = i;
+          freq++;
+          curConsec++;
+          if (curConsec > maxConsec) maxConsec = curConsec;
+        } else {
+          curConsec = 0;
+        }
       }
-      if (b.resultNumber !== undefined && !b.resultColors && b.winningColor) {
-        return { ...b, resultColors: colorResultToDots(b.winningColor) };
-      }
-      return b;
+      const missing = firstIdx === -1 ? sample.length : firstIdx;
+      const avgMissing = Math.floor((total - freq) / (freq + 1));
+      return {
+        digit: d,
+        missing,
+        avgMissing,
+        frequency: freq,
+        maxConsecutive: maxConsec,
+      };
     });
-  }, [activePreviewRound, isRevealWindow, myBets, periodInfo.roundId]);
+  }, [chartRows]);
+
+  // My History: automatically hide settled trades older than 2 days (48h) and preview closing round at <= 3s
+  const filteredMyBets = useMemo(() => {
+    const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
+    return myBets
+      .filter((b) => {
+        if (b.status === 'PENDING') return true;
+        const createdMs = Date.parse(b.createdAt);
+        if (Number.isNaN(createdMs)) return true;
+        return nowMs - createdMs <= twoDaysMs;
+      })
+      .map((b) => {
+        if (b.status === 'PENDING' && b.roundId === periodInfo.roundId && isRevealWindow) {
+          const rates = getWingoPayoutRates(b.gameCode, gamesConfig, globalConfig.multipliers);
+          const bType = b.betType.toUpperCase();
+          const sel = String(b.selection || '').trim().toUpperCase();
+          let winMultiplier = 0;
+          if (bType === 'NUMBER') {
+            if (Number(sel) === activePreviewRound.number) {
+              winMultiplier = rates.numberPayoutRate;
+            }
+          } else if (bType === 'SIZE' || bType === 'BIG_SMALL') {
+            if (sel === activePreviewRound.size) {
+              winMultiplier = rates.bigSmallPayoutRate;
+            }
+          } else if (bType === 'COLOR') {
+            if (sel === 'VIOLET') {
+              winMultiplier = activePreviewRound.colors.includes('VIOLET') ? rates.violetPayoutRate : 0;
+            } else if (sel === 'GREEN') {
+              if (activePreviewRound.colorResult === 'GREEN') {
+                winMultiplier = rates.colorPayoutRate;
+              } else if (activePreviewRound.colorResult === 'GREEN_VIOLET') {
+                winMultiplier = rates.colorVioletSplitRate;
+              }
+            } else if (sel === 'RED') {
+              if (activePreviewRound.colorResult === 'RED') {
+                winMultiplier = rates.colorPayoutRate;
+              } else if (activePreviewRound.colorResult === 'RED_VIOLET') {
+                winMultiplier = rates.colorVioletSplitRate;
+              }
+            }
+          }
+          const previewWon = winMultiplier > 0;
+          const previewGross = previewWon ? round2(b.stakeAmount * winMultiplier) : 0;
+          return {
+            ...b,
+            status: previewWon ? ('WON' as const) : ('LOST' as const),
+            grossPayout: previewGross,
+            payout: previewGross,
+            resultNumber: activePreviewRound.number,
+            resultSize: activePreviewRound.size,
+            resultColors: activePreviewRound.colors,
+            winningColor: activePreviewRound.colorResult,
+          };
+        }
+        if (b.resultNumber !== undefined && !b.resultColors && b.winningColor) {
+          return { ...b, resultColors: colorResultToDots(b.winningColor) };
+        }
+        return b;
+      });
+  }, [activePreviewRound, gamesConfig, globalConfig.multipliers, isRevealWindow, myBets, nowMs, periodInfo.roundId]);
 
   const totalMyPages = Math.max(1, Math.ceil(filteredMyBets.length / 10));
-  const pagedMyBets = filteredMyBets.slice((myHistoryPage - 1) * 10, myHistoryPage * 10);
+  const safeMyPage = Math.min(myHistoryPage, totalMyPages);
+  const pagedMyBets = filteredMyBets.slice((safeMyPage - 1) * 10, safeMyPage * 10);
 
   const mm = String(Math.floor(periodInfo.remainingSec / 60)).padStart(2, '0');
   const ss = String(periodInfo.remainingSec % 60).padStart(2, '0');
-  const activeSpec = getGameSpecByInterval(activeInterval);
 
   const renderColorDot = (c: WingoColor) => {
     if (c === 'GREEN') return 'bg-[#16A34A]';
@@ -743,7 +848,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         ? globalConfig.announcementHi || globalConfig.announcement
         : globalConfig.announcement;
 
-  const totalGamePages = Math.max(1, Math.ceil(gameHistoryRows.length / 10));
+  const totalGamePages = Math.max(1, Math.ceil(displayHistoryRows.length / 10));
 
   return (
     <div className="space-y-4">
@@ -837,6 +942,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
               onClick={() => {
                 onChangeInterval(m.interval);
                 setGameHistoryPage(1);
+                setChartPage(1);
                 setMyHistoryPage(1);
               }}
               className={`py-2 px-1.5 rounded-xl flex flex-col items-center justify-center gap-1 transition-all ${
@@ -858,7 +964,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 <Clock className="w-4 h-4" />
               </span>
               <span className="text-[11px] font-bold leading-tight text-center whitespace-nowrap">
-                {m.label.replace('WinGo', 'Wingo')}
+                {m.label}
               </span>
             </button>
           );
@@ -867,49 +973,53 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
       {/* Golden Split Period & Countdown Ticket Card */}
       <div
-        className="relative rounded-2xl p-4 text-slate-950 shadow-sm overflow-hidden"
-        style={{ background: 'linear-gradient(135deg, #FACC15 0%, #F59E0B 100%)' }}
+        className="relative rounded-2xl px-3.5 py-3.5 text-slate-950 shadow-sm overflow-hidden"
+        style={{ background: 'linear-gradient(135deg, #FCD34D 0%, #F59E0B 100%)' }}
       >
         {/* Ticket center notches */}
         <span className="hidden sm:block absolute left-1/2 -top-2.5 -translate-x-1/2 w-5 h-5 rounded-full bg-[#F4F5F7]" />
         <span className="hidden sm:block absolute left-1/2 -bottom-2.5 -translate-x-1/2 w-5 h-5 rounded-full bg-[#F4F5F7]" />
 
         <div className="grid grid-cols-12 items-center gap-2">
-          {/* Left Half */}
+          {/* Left Half: How to play + Game name + 5 recent balls */}
           <div className="col-span-6 pr-2 sm:border-r sm:border-dashed sm:border-amber-900/25 space-y-2">
             <button
               type="button"
               onClick={() => setHowToPlayOpen(true)}
-              className="px-3 py-1 rounded-full border border-slate-900/35 bg-white/30 hover:bg-white/50 text-[11px] font-bold text-slate-950 inline-flex items-center gap-1 transition-colors"
+              className="px-3 py-1 rounded-full border border-white/75 bg-white/25 hover:bg-white/45 text-[11px] font-bold text-white shadow-2xs inline-flex items-center gap-1 transition-colors"
             >
               <BookOpen className="w-3 h-3" />
               <span>How to play</span>
             </button>
-            <div className="text-xs font-extrabold text-slate-950">{slipMarketTitle}</div>
-            <div className="text-[11px] font-mono font-bold text-slate-900/80 tabular-nums truncate">
-              {activeSpec.shortLabel} · #{periodInfo.periodId.slice(-6)}
+            <div className="text-xs font-extrabold text-white drop-shadow-2xs">
+              {activeSpec.label}
+            </div>
+            <div className="flex items-center gap-1.5 pt-0.5">
+              {displayHistoryRows.slice(0, 5).map((r) => (
+                <WingoChipBall key={r.id} number={r.number} size="xs" />
+              ))}
             </div>
           </div>
 
           {/* Right Half */}
           <div className="col-span-6 pl-2 flex flex-col items-end text-right">
-            <span className="text-[11px] font-bold text-slate-900/80">{t.timeRemaining}</span>
+            <span className="text-[11px] font-bold text-white/95">{t.timeRemaining}</span>
             <div className="mt-1.5 flex items-center gap-1 font-mono tabular-nums">
-              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-white text-slate-900 text-lg font-extrabold flex items-center justify-center shadow-xs">
                 {mm[0]}
               </span>
-              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-white text-slate-900 text-lg font-extrabold flex items-center justify-center shadow-xs">
                 {mm[1]}
               </span>
-              <span className="text-lg font-black text-slate-950">:</span>
-              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
+              <span className="text-lg font-black text-white">:</span>
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-white text-slate-900 text-lg font-extrabold flex items-center justify-center shadow-xs">
                 {ss[0]}
               </span>
-              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-white text-slate-900 text-lg font-extrabold flex items-center justify-center shadow-xs">
                 {ss[1]}
               </span>
             </div>
-            <div className="mt-1.5 text-[11px] sm:text-xs font-mono font-extrabold text-slate-950 tabular-nums">
+            <div className="mt-1.5 text-[11px] sm:text-xs font-mono font-extrabold text-white tabular-nums">
               {periodInfo.periodId}
             </div>
           </div>
@@ -931,7 +1041,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
       {/* Main Trading Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left: Trade Controls */}
-        <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-4 sm:p-5 relative overflow-hidden shadow-xs">
+        <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-3.5 sm:p-5 relative overflow-hidden shadow-xs">
           {isBettingLocked && (
             <div className="absolute inset-0 z-20 bg-white/85 backdrop-blur-xs flex flex-col items-center justify-center p-4 text-center">
               <div className="w-16 h-16 rounded-2xl bg-slate-900 text-[#FACC15] flex items-center justify-center mb-3 shadow-sm">
@@ -949,34 +1059,34 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'GREEN')}
-              className="h-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
+              className="h-10 sm:h-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
             >
-              GREEN
+              Green
             </button>
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'VIOLET')}
-              className="h-11 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
+              className="h-10 sm:h-11 rounded-xl bg-[#A855F7] hover:bg-[#9333EA] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
             >
-              VIOLET
+              Violet
             </button>
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'RED')}
-              className="h-11 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
+              className="h-10 sm:h-11 rounded-xl bg-[#EF4444] hover:bg-[#DC2626] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
             >
-              RED
+              Red
             </button>
           </div>
 
           {/* 0 - 9 Number Grid with 3D Casino-Chip Balls */}
-          <div className="mt-3.5 grid grid-cols-5 gap-2 bg-[#F4F5F7] p-3 rounded-2xl border border-slate-200/70">
+          <div className="mt-3 grid grid-cols-5 gap-2 bg-[#F4F5F7] p-2.5 sm:p-3 rounded-2xl border border-slate-200/70">
             {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
               <button
                 key={num}
                 type="button"
                 onClick={() => openSlip('NUMBER', String(num))}
-                className="flex flex-col items-center justify-center py-1 rounded-xl hover:bg-white/80 transition-all active:scale-95"
+                className="flex flex-col items-center justify-center py-0.5 rounded-xl hover:bg-white/80 transition-all active:scale-95"
               >
                 <WingoChipBall number={num} size="lg" />
               </button>
@@ -984,7 +1094,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
           </div>
 
           {/* Quick Random & Multiplier Bar */}
-          <div className="mt-3.5 grid grid-cols-[1.45fr_repeat(6,1fr)] gap-1 sm:flex sm:items-center sm:gap-1.5">
+          <div className="mt-3 grid grid-cols-[1.45fr_repeat(6,1fr)] gap-1 sm:flex sm:items-center sm:gap-1.5">
             <button
               type="button"
               onClick={handleRandomBet}
@@ -1016,14 +1126,14 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             <button
               type="button"
               onClick={() => openSlip('SIZE', 'BIG')}
-              className="h-11 bg-[#FB923C] hover:bg-[#F97316] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
+              className="h-10 sm:h-11 bg-gradient-to-r from-[#FFA726] to-[#F59E0B] hover:brightness-95 text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
             >
               Big
             </button>
             <button
               type="button"
               onClick={() => openSlip('SIZE', 'SMALL')}
-              className="h-11 bg-[#3B82F6] hover:bg-[#2563EB] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
+              className="h-10 sm:h-11 bg-gradient-to-r from-[#60A5FA] to-[#3B82F6] hover:brightness-95 text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
             >
               Small
             </button>
@@ -1032,7 +1142,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
         {/* Right: History & Chart */}
         <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 overflow-hidden shadow-xs">
-          <div className="grid grid-cols-3 bg-slate-50/70 p-2 gap-2">
+          <div className="grid grid-cols-3 bg-[#F4F5F7] p-2 gap-2">
             {(['game', 'chart', 'my'] as const).map((tabKey) => (
               <button
                 key={tabKey}
@@ -1040,7 +1150,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 onClick={() => setHistoryTab(tabKey)}
                 className={`py-2.5 text-xs sm:text-sm font-bold rounded-xl transition-all whitespace-nowrap ${
                   historyTab === tabKey
-                    ? 'bg-[#FACC15] text-slate-950 shadow-xs'
+                    ? 'bg-gradient-to-r from-[#FBBF24] to-[#F59E0B] text-white shadow-xs'
                     : 'bg-white text-slate-600 border border-slate-200/70 hover:text-slate-900'
                 }`}
               >
@@ -1049,13 +1159,13 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             ))}
           </div>
 
-          <div className="p-3 sm:p-5">
+          <div className="p-3 sm:p-4">
             {historyTab === 'game' && (
               <div>
                 <div className="overflow-x-auto rounded-2xl border border-slate-100">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="bg-[#EAB308] text-white text-xs font-bold">
+                      <tr className="bg-gradient-to-r from-[#FBBF24] to-[#F59E0B] text-white text-xs font-bold">
                         <th className="py-3 px-3 sm:px-3.5">{t.period}</th>
                         <th className="py-3 px-2 sm:px-3 text-center">Number</th>
                         <th className="py-3 px-2 sm:px-3 text-center">Big Small</th>
@@ -1063,32 +1173,40 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-sm">
-                      {gameHistoryRows
+                      {displayHistoryRows
                         .slice((gameHistoryPage - 1) * 10, gameHistoryPage * 10)
-                        .map((row) => (
-                          <tr key={row.id} className="hover:bg-slate-50/70">
-                            <td className="py-2.5 px-3 sm:px-3.5 font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-slate-700">
-                              {row.periodId}
-                            </td>
-                            <td className="py-2.5 px-2 sm:px-3 text-center">
-                              <WingoResultDigit number={row.number} size="md" />
-                            </td>
-                            <td className="py-2.5 px-2 sm:px-3 text-center text-xs font-bold text-slate-800">
-                              {row.size === 'BIG' ? 'Big' : 'Small'}
-                            </td>
-                            <td className="py-2.5 px-3 sm:px-3.5 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
-                                {row.colors.map((c) => (
-                                  <span
-                                    key={c}
-                                    className={`w-3 h-3 rounded-full inline-block ${renderColorDot(c)}`}
-                                    title={c}
-                                  />
-                                ))}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
+                        .map((row) => {
+                          const isPreview = row.periodId === periodInfo.periodId && isRevealWindow;
+                          return (
+                            <tr key={row.id} className="hover:bg-slate-50/70">
+                              <td className="py-2.5 px-3 sm:px-3.5 font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-slate-700">
+                                <span className="inline-flex items-center gap-1">
+                                  <span>{row.periodId}</span>
+                                  {isPreview && (
+                                    <span className="text-[9px] font-bold text-[#D97706]">•</span>
+                                  )}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-2 sm:px-3 text-center">
+                                <WingoResultDigit number={row.number} size="md" />
+                              </td>
+                              <td className="py-2.5 px-2 sm:px-3 text-center text-xs font-bold text-slate-800">
+                                {row.size === 'BIG' ? 'Big' : 'Small'}
+                              </td>
+                              <td className="py-2.5 px-3 sm:px-3.5 text-right">
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {row.colors.map((c) => (
+                                    <span
+                                      key={c}
+                                      className={`w-3 h-3 rounded-full inline-block ${renderColorDot(c)}`}
+                                      title={c}
+                                    />
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                     </tbody>
                   </table>
                 </div>
@@ -1098,7 +1216,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                     type="button"
                     disabled={gameHistoryPage <= 1}
                     onClick={() => setGameHistoryPage((p) => Math.max(1, p - 1))}
-                    className="h-9 w-9 rounded-xl bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700 disabled:opacity-40"
+                    className="h-9 w-9 rounded-xl bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 disabled:opacity-40"
                     aria-label="Previous page"
                   >
                     <ChevronLeft className="w-4 h-4" />
@@ -1110,7 +1228,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                     type="button"
                     disabled={gameHistoryPage >= totalGamePages}
                     onClick={() => setGameHistoryPage((p) => Math.min(totalGamePages, p + 1))}
-                    className="h-9 w-9 rounded-xl bg-[#FACC15] hover:brightness-95 flex items-center justify-center text-slate-950 disabled:opacity-40"
+                    className="h-9 w-9 rounded-xl bg-[#FBBF24] hover:bg-[#F59E0B] flex items-center justify-center text-white disabled:opacity-40"
                     aria-label="Next page"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -1120,48 +1238,186 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             )}
 
             {historyTab === 'chart' && (
-              <div className="space-y-2">
-                {chartRows.map((row) => {
-                  const isPreview = row.periodId === periodInfo.periodId && isRevealWindow;
-                  return (
-                    <div
-                      key={row.id}
-                      className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2 py-2 px-2.5 sm:px-3 rounded-xl bg-slate-50/70 border border-slate-100"
-                    >
-                      <div className="flex items-center justify-between sm:justify-start gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-slate-700 truncate">
-                            {row.periodId}
-                          </span>
-                          {isPreview && (
-                            <span className="text-[10px] font-bold text-[#CA8A04] shrink-0">
-                              Closing
-                            </span>
-                          )}
-                        </div>
+              <div className="space-y-3">
+                {/* Statistic (last 100 period) Panel */}
+                <div className="rounded-2xl border border-slate-100 bg-white p-2.5 sm:p-3 space-y-2">
+                  <div className="text-xs font-extrabold text-slate-800">
+                    Statistic (last 100 period)
+                  </div>
+
+                  {/* Winning Numbers row */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-[88px] sm:w-[132px] shrink-0 text-[10px] sm:text-xs font-medium text-slate-600 leading-tight">
+                      Winning Numbers
+                    </span>
+                    <div className="flex-1 grid grid-cols-10 items-center">
+                      {chartStats.map((s) => (
                         <span
-                          className={`sm:hidden text-[11px] font-bold shrink-0 ${
-                            row.size === 'BIG' ? 'text-[#FB923C]' : 'text-[#3B82F6]'
-                          }`}
+                          key={s.digit}
+                          className="w-[18px] h-[18px] sm:w-5 sm:h-5 mx-auto rounded-full border border-[#EF4444] text-[#EF4444] text-[10px] font-mono font-bold flex items-center justify-center"
                         >
-                          {row.size === 'BIG' ? 'Big' : 'Small'}
+                          {s.digit}
                         </span>
-                      </div>
-                      <div className="grid grid-cols-10 gap-1 sm:flex sm:items-center sm:gap-1">
-                        {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
-                          <WingoSmallBall key={n} number={n} active={row.number === n} />
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Missing row */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-[88px] sm:w-[132px] shrink-0 text-[10px] sm:text-xs font-medium text-slate-600 leading-tight">
+                      Missing
+                    </span>
+                    <div className="flex-1 grid grid-cols-10 text-center text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
+                      {chartStats.map((s) => (
+                        <span key={s.digit}>{s.missing}</span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Avg missing row */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-[88px] sm:w-[132px] shrink-0 text-[10px] sm:text-xs font-medium text-slate-600 leading-tight">
+                      Avg missing
+                    </span>
+                    <div className="flex-1 grid grid-cols-10 text-center text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
+                      {chartStats.map((s) => (
+                        <span key={s.digit}>{s.avgMissing}</span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Frequency row */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-[88px] sm:w-[132px] shrink-0 text-[10px] sm:text-xs font-medium text-slate-600 leading-tight">
+                      Frequency
+                    </span>
+                    <div className="flex-1 grid grid-cols-10 text-center text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
+                      {chartStats.map((s) => (
+                        <span key={s.digit}>{s.frequency}</span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Max consecutive row */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-[88px] sm:w-[132px] shrink-0 text-[10px] sm:text-xs font-medium text-slate-600 leading-tight">
+                      Max consecutive
+                    </span>
+                    <div className="flex-1 grid grid-cols-10 text-center text-[10px] sm:text-xs font-mono tabular-nums text-slate-500">
+                      {chartStats.map((s) => (
+                        <span key={s.digit}>{s.maxConsecutive}</span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 10-Row Chart Matrix with Red Zigzag Line */}
+                <div className="rounded-2xl border border-slate-100 overflow-hidden bg-white">
+                  {/* Chart Header */}
+                  <div className="flex items-center gap-1.5 px-2 sm:px-3 py-2.5 bg-gradient-to-r from-[#FBBF24] to-[#F59E0B] text-white text-[11px] sm:text-xs font-bold">
+                    <span className="w-[100px] sm:w-[140px] shrink-0">{t.period}</span>
+                    <span className="flex-1 text-center">Number</span>
+                    <span className="w-5 sm:w-10 text-right shrink-0">B/S</span>
+                  </div>
+
+                  <div className="px-2 sm:px-3 flex items-stretch gap-1.5">
+                    {/* Left Column: Period IDs */}
+                    <div className="w-[100px] sm:w-[140px] shrink-0 divide-y divide-slate-100">
+                      {pagedChartRows.map((row) => {
+                        const isPreview = row.periodId === periodInfo.periodId && isRevealWindow;
+                        return (
+                          <div key={row.id} className="h-10 flex items-center gap-1 min-w-0">
+                            <span className="font-mono tabular-nums text-[9.5px] sm:text-xs font-semibold text-slate-700 truncate">
+                              {row.periodId}
+                            </span>
+                            {isPreview && (
+                              <span className="text-[9px] font-bold text-[#D97706] shrink-0">
+                                •
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Middle Column: 10-column [0..9] Balls + Exact Red Zigzag Polyline */}
+                    <div className="flex-1 relative min-w-0">
+                      {pagedChartRows.length > 1 && (
+                        <svg
+                          viewBox={`0 0 1000 ${pagedChartRows.length * 40}`}
+                          preserveAspectRatio="none"
+                          className="pointer-events-none absolute inset-0 w-full h-full z-0"
+                        >
+                          <polyline
+                            fill="none"
+                            stroke="#EF4444"
+                            strokeWidth="1.4"
+                            vectorEffect="non-scaling-stroke"
+                            points={pagedChartRows
+                              .map((r, i) => `${r.number * 100 + 50},${i * 40 + 20}`)
+                              .join(' ')}
+                          />
+                        </svg>
+                      )}
+                      <div className="divide-y divide-slate-100 relative z-10">
+                        {pagedChartRows.map((row) => (
+                          <div key={row.id} className="h-10 grid grid-cols-10 items-center">
+                            {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
+                              <WingoSmallBall key={n} number={n} active={row.number === n} />
+                            ))}
+                          </div>
                         ))}
                       </div>
-                      <span
-                        className={`hidden sm:inline-block text-xs font-bold w-12 text-right shrink-0 ${
-                          row.size === 'BIG' ? 'text-[#FB923C]' : 'text-[#3B82F6]'
-                        }`}
-                      >
-                        {row.size === 'BIG' ? 'Big' : 'Small'}
-                      </span>
                     </div>
-                  );
-                })}
+
+                    {/* Right Column: Big / Small */}
+                    <div className="w-5 sm:w-10 shrink-0 divide-y divide-slate-100">
+                      {pagedChartRows.map((row) => (
+                        <div key={row.id} className="h-10 flex items-center justify-end">
+                          <span
+                            className={`sm:hidden text-[11px] font-extrabold ${
+                              row.size === 'BIG' ? 'text-[#F59E0B]' : 'text-[#3B82F6]'
+                            }`}
+                          >
+                            {row.size === 'BIG' ? 'B' : 'S'}
+                          </span>
+                          <span
+                            className={`hidden sm:inline text-xs font-bold ${
+                              row.size === 'BIG' ? 'text-[#F59E0B]' : 'text-[#3B82F6]'
+                            }`}
+                          >
+                            {row.size === 'BIG' ? 'Big' : 'Small'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Chart Pagination < 1/50 > */}
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-center gap-6">
+                  <button
+                    type="button"
+                    disabled={safeChartPage <= 1}
+                    onClick={() => setChartPage((p) => Math.max(1, p - 1))}
+                    className="h-9 w-9 rounded-xl bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 disabled:opacity-40"
+                    aria-label="Previous chart page"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="text-xs font-mono font-bold tabular-nums text-slate-600">
+                    {safeChartPage}/{totalChartPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeChartPage >= totalChartPages}
+                    onClick={() => setChartPage((p) => Math.min(totalChartPages, p + 1))}
+                    className="h-9 w-9 rounded-xl bg-[#FBBF24] hover:bg-[#F59E0B] flex items-center justify-center text-white disabled:opacity-40"
+                    aria-label="Next chart page"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1410,24 +1666,24 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 </div>
 
                 {filteredMyBets.length > 0 && (
-                  <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
+                  <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-center gap-6">
                     <button
                       type="button"
-                      disabled={myHistoryPage <= 1}
+                      disabled={safeMyPage <= 1}
                       onClick={() => setMyHistoryPage((p) => Math.max(1, p - 1))}
-                      className="h-9 w-9 rounded-xl border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      className="h-9 w-9 rounded-xl bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 disabled:opacity-40"
                       aria-label="Previous page"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
-                    <span className="text-xs font-mono tabular-nums text-slate-600">
-                      Page {myHistoryPage} / {totalMyPages}
+                    <span className="text-xs font-mono font-bold tabular-nums text-slate-600">
+                      {safeMyPage}/{totalMyPages}
                     </span>
                     <button
                       type="button"
-                      disabled={myHistoryPage >= totalMyPages}
+                      disabled={safeMyPage >= totalMyPages}
                       onClick={() => setMyHistoryPage((p) => Math.min(totalMyPages, p + 1))}
-                      className="h-9 w-9 rounded-xl border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      className="h-9 w-9 rounded-xl bg-[#FBBF24] hover:bg-[#F59E0B] flex items-center justify-center text-white disabled:opacity-40"
                       aria-label="Next page"
                     >
                       <ChevronRight className="w-4 h-4" />
@@ -1592,6 +1848,13 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                   {tradeFeedback.text}
                 </div>
               )}
+
+              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+                <span>Payout ({activeSlipPayoutRate}x)</span>
+                <span className="font-mono font-bold text-slate-800">
+                  {formatCurrency2(previewPotentialGrossPayout, user.country)}
+                </span>
+              </div>
             </div>
 
             {/* Bottom Split Bar: Cancel | Total amount */}

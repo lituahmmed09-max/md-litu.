@@ -57,14 +57,14 @@ export const DEFAULT_GLOBAL_CONFIG: PlatformGlobalConfig = {
   announcementBn: 'RWIN লাইভ WinGo ট্রেডিংয়ে স্বাগতম। ৩০সে, ১মি, ৩মি ও ৫মি মার্কেটে তাৎক্ষণিক সেটেলমেন্ট।',
   announcementHi: 'RWIN लाइव WinGo ट्रेडिंग में आपका स्वागत है। 30s, 1m, 3m और 5m मार्केट में तुरंत सेटलमेंट।',
   multipliers: {
-    green: 2,
-    red: 2,
-    violet: 4.5,
-    greenViolet: 1.5,
-    redViolet: 1.5,
-    big: 2,
-    small: 2,
-    number: 9,
+    green: 1.96,
+    red: 1.96,
+    violet: 4.41,
+    greenViolet: 1.48,
+    redViolet: 1.48,
+    big: 1.96,
+    small: 1.96,
+    number: 8.82,
   },
   commissionRates: {
     tier1: 0.03,
@@ -168,7 +168,7 @@ export const DEFAULT_IN_CONFIG: PlatformCountryConfig = {
       docId: 'in_bank',
       method: 'bank',
       androidMethod: 'BANK',
-      label: 'Bank Transfer',
+      label: 'Bank',
       channel: 'IMPS/NEFT',
       country: 'IN',
       enabled: true,
@@ -516,6 +516,11 @@ export function normalizeUserProfile(
     dailyCheckInStreak: Math.trunc(Number(raw.checkInStreak ?? raw.dailyCheckInStreak ?? 0) || 0),
     todayWithdrawDate: typeof raw.todayWithdrawDate === 'string' ? raw.todayWithdrawDate : undefined,
     todayWithdrawCount: Math.trunc(Number(raw.todayWithdrawCount ?? 0) || 0),
+    lockedWalletFullName:
+      typeof raw.lockedWalletFullName === 'string' && raw.lockedWalletFullName.trim()
+        ? raw.lockedWalletFullName.trim()
+        : undefined,
+    walletNameChangeAllowed: raw.walletNameChangeAllowed === true,
     savedAccounts: Array.isArray(raw.savedAccounts) ? raw.savedAccounts : [],
     createdAt: safeToDate(raw.createdAt).toISOString(),
     updatedAt: safeToDate(raw.updatedAt).toISOString(),

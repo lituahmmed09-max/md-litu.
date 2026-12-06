@@ -38,6 +38,7 @@ import type {
   WingoGameCode,
   WinningFeedDoc,
   WinningShowcaseItem,
+  WithdrawalAccountDoc,
   WithdrawalOrder,
 } from '../types/rwin';
 
@@ -320,8 +321,7 @@ export function buildCountryConfigsFromAndroid(
     fallback: PaymentChannelConfig,
     pm: PaymentMethodDoc | undefined,
     minWithdraw: number,
-    maxWithdraw: number,
-    walletAllowed: boolean
+    maxWithdraw: number
   ): PaymentChannelConfig => ({
     docId: pm?.id || fallback.docId,
     method: fallback.method,
@@ -329,7 +329,7 @@ export function buildCountryConfigsFromAndroid(
     label: fallback.label,
     channel: pm?.channel || fallback.channel,
     country: pm?.country || fallback.country,
-    enabled: pm ? pm.enabled && walletAllowed : fallback.enabled && walletAllowed,
+    enabled: pm ? pm.enabled : fallback.enabled,
     accountNumber: pm?.accountNumber || fallback.accountNumber,
     accountName: pm?.channel || fallback.accountName,
     extraInfo: pm?.instructions !== undefined ? pm.instructions : fallback.extraInfo || '',
@@ -352,22 +352,19 @@ export function buildCountryConfigsFromAndroid(
       DEFAULT_BD_CONFIG.channels[0],
       bdBkash,
       appConfig.bkashMinWithdraw,
-      appConfig.bkashMaxWithdraw,
-      appConfig.walletAllowBkash
+      appConfig.bkashMaxWithdraw
     ),
     toChannel(
       DEFAULT_BD_CONFIG.channels[1],
       bdNagad,
       appConfig.nagadMinWithdraw,
-      appConfig.nagadMaxWithdraw,
-      appConfig.walletAllowNagad
+      appConfig.nagadMaxWithdraw
     ),
     toChannel(
       DEFAULT_BD_CONFIG.channels[2],
       bdUsdt,
       appConfig.usdtMinWithdraw,
-      appConfig.usdtMaxWithdraw,
-      appConfig.walletAllowUsdt
+      appConfig.usdtMaxWithdraw
     ),
   ];
 
@@ -376,22 +373,19 @@ export function buildCountryConfigsFromAndroid(
       DEFAULT_IN_CONFIG.channels[0],
       inUpi,
       appConfig.upiMinWithdraw,
-      appConfig.upiMaxWithdraw,
-      appConfig.walletAllowUpi
+      appConfig.upiMaxWithdraw
     ),
     toChannel(
       DEFAULT_IN_CONFIG.channels[1],
       inBank,
       appConfig.bankMinWithdraw,
-      appConfig.bankMaxWithdraw,
-      appConfig.walletAllowBank
+      appConfig.bankMaxWithdraw
     ),
     toChannel(
       DEFAULT_IN_CONFIG.channels[2],
       inUsdt,
       appConfig.usdtInrMinWithdraw,
-      appConfig.usdtInrMaxWithdraw,
-      appConfig.walletAllowUsdt
+      appConfig.usdtInrMaxWithdraw
     ),
   ];
 
@@ -463,6 +457,64 @@ export function mergeUserWithWallet(
     totalWithdraw: wallet.totalWithdrawal,
     totalProfit: wallet.totalProfit,
     turnoverRequired: wallet.withdrawTurnoverRequired,
+  };
+}
+
+export function normalizeWithdrawalAccount(
+  docId: string,
+  raw: Record<string, unknown> | undefined | null
+): WithdrawalAccountDoc {
+  const r = raw || {};
+  return {
+    id: docId,
+    method: normalizeAndroidMethod(r.method),
+    accountNumber: String(r.accountNumber || '').trim(),
+    accountLabel: String(r.accountLabel || r.accountMeta || '').trim(),
+    createdAt: safeToDate(r.createdAt).toISOString(),
+  };
+}
+
+export interface WingoPayoutRates {
+  enabled: boolean;
+  bigSmallPayoutRate: number;
+  colorPayoutRate: number;
+  violetPayoutRate: number;
+  numberPayoutRate: number;
+  colorVioletSplitRate: number;
+}
+
+export function getWingoPayoutRates(
+  gameCode: string,
+  gamesConfig?: Record<string, Record<string, unknown>>,
+  fallbackMultipliers?: {
+    big?: number;
+    green?: number;
+    violet?: number;
+    number?: number;
+  }
+): WingoPayoutRates {
+  const g = gamesConfig?.[gameCode] || gamesConfig?.[gameCode.toUpperCase()];
+  const bigSmallPayoutRate = round2(
+    Math.max(1.01, numOr(g?.bigSmallPayoutRate, fallbackMultipliers?.big ?? 1.96))
+  );
+  const colorPayoutRate = round2(
+    Math.max(1.01, numOr(g?.colorPayoutRate, fallbackMultipliers?.green ?? 1.96))
+  );
+  const violetPayoutRate = round2(
+    Math.max(1.01, numOr(g?.violetPayoutRate, fallbackMultipliers?.violet ?? 4.41))
+  );
+  const numberPayoutRate = round2(
+    Math.max(1.01, numOr(g?.numberPayoutRate, fallbackMultipliers?.number ?? 8.82))
+  );
+  const colorVioletSplitRate = round2(1 + (colorPayoutRate - 1) * 0.5);
+
+  return {
+    enabled: g?.enabled !== false,
+    bigSmallPayoutRate,
+    colorPayoutRate,
+    violetPayoutRate,
+    numberPayoutRate,
+    colorVioletSplitRate,
   };
 }
 
@@ -544,8 +596,8 @@ export function normalizeBet(
   const baseAmount = round2(numOr(raw?.baseAmount, stakeAmount / multiplier));
   const fee = round2(numOr(raw?.fee, stakeAmount * 0.02));
   const contractAmount = round2(numOr(raw?.contractAmount, stakeAmount - fee));
-  const payoutRate = numOr(raw?.payoutRate, betType === 'NUMBER' ? 9 : selection === 'VIOLET' ? 4.5 : 2);
-  const potentialGrossPayout = round2(numOr(raw?.potentialGrossPayout, contractAmount * payoutRate));
+  const payoutRate = numOr(raw?.payoutRate, betType === 'NUMBER' ? 8.82 : selection === 'VIOLET' ? 4.41 : 1.96);
+  const potentialGrossPayout = round2(numOr(raw?.potentialGrossPayout, stakeAmount * payoutRate));
   const grossPayout = round2(numOr(raw?.grossPayout ?? raw?.payout, 0));
   const netProfit = round2(numOr(raw?.netProfit, status === 'WON' ? grossPayout - stakeAmount : status === 'LOST' ? -stakeAmount : 0));
 

@@ -43,31 +43,44 @@
 .wingo-chip-green {
   background: repeating-conic-gradient(
     from -9deg,
-    #16A34A 0deg 18deg,
-    #ECFDF5 18deg 36deg
+    #16A34A 0deg 22deg,
+    #F8FAFC 22deg 36deg
   );
 }
 
 .wingo-chip-red {
   background: repeating-conic-gradient(
     from -9deg,
-    #DC2626 0deg 18deg,
-    #FEF2F2 18deg 36deg
+    #EF4444 0deg 22deg,
+    #F8FAFC 22deg 36deg
   );
 }
 
 .wingo-chip-red-violet {
-  background: conic-gradient(
-    from 135deg,
-    #DC2626 0deg 180deg,
-    #7C3AED 180deg 360deg
-  );
+  background:
+    repeating-conic-gradient(
+      from -9deg,
+      transparent 0deg 22deg,
+      #F8FAFC 22deg 36deg
+    ),
+    conic-gradient(
+      from 135deg,
+      #A855F7 0deg 180deg,
+      #EF4444 180deg 360deg
+    );
 }
 
 .wingo-chip-green-violet {
-  background: conic-gradient(
-    from 135deg,
-    #16A34A 0deg 180deg,
-    #7C3AED 180deg 360deg
-  );
+  background:
+    repeating-conic-gradient(
+      from -9deg,
+      transparent 0deg 22deg,
+      #F8FAFC 22deg 36deg
+    ),
+    conic-gradient(
+      from 135deg,
+      #A855F7 0deg 180deg,
+      #16A34A 180deg 360deg
+    );
 }
+

@@ -7,8 +7,8 @@ import {
   runTransaction,
   serverTimestamp,
   setDoc,
-  updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   ArrowDownLeft,
@@ -37,10 +37,12 @@ import {
   round2,
 } from '../lib/constants';
 import {
+  normalizeAndroidMethod,
   normalizeDeposit,
   normalizeTransaction,
   normalizeWalletDoc,
   normalizeWithdrawal,
+  normalizeWithdrawalAccount,
 } from '../lib/androidSync';
 import { getTranslations } from '../lib/i18n';
 import type {
@@ -49,9 +51,9 @@ import type {
   LanguageCode,
   PaymentMethod,
   PlatformCountryConfig,
-  SavedPayoutAccount,
   UserProfile,
   WalletTransaction,
+  WithdrawalAccountDoc,
   WithdrawalOrder,
 } from '../types/rwin';
 
@@ -59,10 +61,27 @@ interface WalletCenterProps {
   user: UserProfile;
   countryConfig: PlatformCountryConfig;
   appConfig: AppConfigDoc;
+  withdrawalAccounts?: WithdrawalAccountDoc[];
   language: LanguageCode;
   initialMode?: 'overview' | 'deposit' | 'withdraw' | 'ledger';
   onBack?: () => void;
   onOpenVault?: () => void;
+}
+
+function isWithdrawMethodAllowed(method: PaymentMethod, cfg: AppConfigDoc): boolean {
+  if (method === 'bkash') return cfg.walletAllowBkash;
+  if (method === 'nagad') return cfg.walletAllowNagad;
+  if (method === 'upi') return cfg.walletAllowUpi;
+  if (method === 'bank') return cfg.walletAllowBank;
+  return cfg.walletAllowUsdt;
+}
+
+function getWithdrawTabCopy(method: PaymentMethod, cfg: AppConfigDoc): { title: string; subtitle: string } {
+  if (method === 'nagad') return { title: 'Nagad', subtitle: 'BDT Mobile' };
+  if (method === 'bkash') return { title: 'bKash', subtitle: 'BDT Mobile' };
+  if (method === 'upi') return { title: 'UPI', subtitle: 'INR UPI' };
+  if (method === 'bank') return { title: 'Bank', subtitle: 'IMPS / NEFT' };
+  return { title: 'USDT', subtitle: cfg.usdtWalletSubtitle || 'USDT (TRC-20)' };
 }
 
 async function compressImageToDataUrl(file: File): Promise<string> {
@@ -133,6 +152,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   user,
   countryConfig,
   appConfig,
+  withdrawalAccounts: withdrawalAccountsProp,
   language,
   initialMode = 'overview',
   onBack,
@@ -156,36 +176,42 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const usdtDepRate = user.country === 'BD' ? appConfig.usdtDepositRate : appConfig.usdtInrDepositRate;
   const usdtWdRate = user.country === 'BD' ? appConfig.usdtWithdrawRate : appConfig.usdtInrWithdrawRate;
 
-  const enabledChannels = useMemo(
+  const enabledDepositChannels = useMemo(
     () => countryConfig.channels.filter((c) => c.enabled),
     [countryConfig.channels]
   );
 
+  const enabledWithdrawChannels = useMemo(
+    () => countryConfig.channels.filter((c) => isWithdrawMethodAllowed(c.method, appConfig)),
+    [appConfig, countryConfig.channels]
+  );
+
   const [selectedDepositMethod, setSelectedDepositMethod] = useState<PaymentMethod>(
-    () => enabledChannels[0]?.method || (user.country === 'BD' ? 'bkash' : 'upi')
+    () => enabledDepositChannels[0]?.method || (user.country === 'BD' ? 'bkash' : 'upi')
   );
   const [selectedWithdrawMethod, setSelectedWithdrawMethod] = useState<PaymentMethod>(
-    () => enabledChannels[0]?.method || (user.country === 'BD' ? 'bkash' : 'upi')
+    () => enabledWithdrawChannels[0]?.method || (user.country === 'BD' ? 'bkash' : 'upi')
   );
 
   useEffect(() => {
-    if (enabledChannels.length > 0) {
-      if (!enabledChannels.some((c) => c.method === selectedDepositMethod)) {
-        setSelectedDepositMethod(enabledChannels[0].method);
-      }
-      if (!enabledChannels.some((c) => c.method === selectedWithdrawMethod)) {
-        setSelectedWithdrawMethod(enabledChannels[0].method);
-      }
+    if (enabledDepositChannels.length > 0 && !enabledDepositChannels.some((c) => c.method === selectedDepositMethod)) {
+      setSelectedDepositMethod(enabledDepositChannels[0].method);
     }
-  }, [enabledChannels, selectedDepositMethod, selectedWithdrawMethod]);
+  }, [enabledDepositChannels, selectedDepositMethod]);
+
+  useEffect(() => {
+    if (enabledWithdrawChannels.length > 0 && !enabledWithdrawChannels.some((c) => c.method === selectedWithdrawMethod)) {
+      setSelectedWithdrawMethod(enabledWithdrawChannels[0].method);
+    }
+  }, [enabledWithdrawChannels, selectedWithdrawMethod]);
 
   const activeDepositChannel = useMemo(
-    () => enabledChannels.find((c) => c.method === selectedDepositMethod) || enabledChannels[0],
-    [enabledChannels, selectedDepositMethod]
+    () => enabledDepositChannels.find((c) => c.method === selectedDepositMethod) || enabledDepositChannels[0],
+    [enabledDepositChannels, selectedDepositMethod]
   );
   const activeWithdrawChannel = useMemo(
-    () => enabledChannels.find((c) => c.method === selectedWithdrawMethod) || enabledChannels[0],
-    [enabledChannels, selectedWithdrawMethod]
+    () => enabledWithdrawChannels.find((c) => c.method === selectedWithdrawMethod) || enabledWithdrawChannels[0],
+    [enabledWithdrawChannels, selectedWithdrawMethod]
   );
 
   const isDepositUsdt = activeDepositChannel?.method === 'usdt';
@@ -200,11 +226,16 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const [depositMsg, setDepositMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Withdraw form state
+  // Withdraw form & Add Account modal state
+  const lockedFullName = (user.lockedWalletFullName || '').trim();
+  const nameChangeAllowed = user.walletNameChangeAllowed === true;
+  const canEditHolderName = !lockedFullName || nameChangeAllowed;
+
   const [withdrawAmount, setWithdrawAmount] = useState('');
   const [selectedAccountId, setSelectedAccountId] = useState('');
+  const [holderNameInput, setHolderNameInput] = useState(lockedFullName);
   const [newAccNumber, setNewAccNumber] = useState('');
-  const [newAccMeta, setNewAccMeta] = useState('');
+  const [modalError, setModalError] = useState('');
   const [addingAccount, setAddingAccount] = useState(false);
   const [withdrawBusy, setWithdrawBusy] = useState(false);
   const [withdrawMsg, setWithdrawMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -213,6 +244,9 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const [deposits, setDeposits] = useState<DepositOrder[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalOrder[]>([]);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
+  const [localWithdrawalAccounts, setLocalWithdrawalAccounts] = useState<WithdrawalAccountDoc[]>([]);
+
+  const allWithdrawalAccounts = withdrawalAccountsProp ?? localWithdrawalAccounts;
 
   useEffect(() => {
     const uid = user?.uid || auth.currentUser?.uid;
@@ -254,16 +288,33 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       (err) => console.warn('transactions listener warning:', err)
     );
 
+    let unsubAcc: (() => void) | undefined;
+    if (withdrawalAccountsProp === undefined) {
+      unsubAcc = onSnapshot(
+        collection(db, 'users', uid, 'withdrawalAccounts'),
+        (snap) => {
+          setLocalWithdrawalAccounts(
+            snap.docs
+              .map((d) => normalizeWithdrawalAccount(d.id, d.data() as Record<string, unknown>))
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          );
+        },
+        (err) => console.warn('withdrawalAccounts listener warning:', err)
+      );
+    }
+
     return () => {
       unsubDep();
       unsubWd();
       unsubTx();
+      unsubAcc?.();
     };
-  }, [user.country, user?.uid]);
+  }, [user.country, user?.uid, withdrawalAccountsProp]);
 
   const savedAccountsForMethod = useMemo(() => {
-    return (user.savedAccounts || []).filter((a) => a.method === selectedWithdrawMethod);
-  }, [selectedWithdrawMethod, user.savedAccounts]);
+    const targetAndroidMethod = normalizeAndroidMethod(selectedWithdrawMethod);
+    return allWithdrawalAccounts.filter((a) => a.method === targetAndroidMethod);
+  }, [allWithdrawalAccounts, selectedWithdrawMethod]);
 
   useEffect(() => {
     if (savedAccountsForMethod.length > 0) {
@@ -397,48 +448,106 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
     }
   };
 
+  const openAddAccountModal = () => {
+    setHolderNameInput(lockedFullName);
+    setNewAccNumber('');
+    setModalError('');
+    setAddAccountOpen(true);
+  };
+
   const handleSavePayoutAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newAccNumber.trim() || newAccNumber.trim().length < 4) {
-      setWithdrawMsg({ type: 'err', text: 'Enter a valid account or wallet address.' });
+    setModalError('');
+
+    if (!isWithdrawMethodAllowed(selectedWithdrawMethod, appConfig)) {
+      setModalError(`${getWithdrawTabCopy(selectedWithdrawMethod, appConfig).title} wallets are currently disabled.`);
       return;
     }
 
-    const maxAllowed =
-      selectedWithdrawMethod === 'usdt'
-        ? appConfig.maxUsdtWalletsPerUser
-        : user.country === 'IN'
-          ? appConfig.maxIndiaWalletsPerUser
-          : appConfig.maxMobileWalletsPerUser;
-    if (maxAllowed > 0 && savedAccountsForMethod.length >= maxAllowed) {
-      setWithdrawMsg({
-        type: 'err',
-        text: `Maximum ${maxAllowed} saved ${selectedWithdrawMethod.toUpperCase()} payout account(s) allowed.`,
-      });
+    const finalName = (canEditHolderName ? holderNameInput : lockedFullName).trim();
+    if (finalName.length < 2) {
+      setModalError('Enter your Account Holder Full Name (minimum 2 characters).');
+      return;
+    }
+
+    const cleanNumber = newAccNumber.trim();
+    if (cleanNumber.length < 4) {
+      setModalError('Enter a valid account number or wallet address.');
+      return;
+    }
+
+    const androidMethod = normalizeAndroidMethod(selectedWithdrawMethod);
+    const isUsdt = androidMethod === 'USDT';
+    const isIndiaMethod = androidMethod === 'UPI' || androidMethod === 'BANK';
+
+    const maxAllowed = isUsdt
+      ? appConfig.maxUsdtWalletsPerUser
+      : isIndiaMethod
+        ? appConfig.maxIndiaWalletsPerUser
+        : appConfig.maxMobileWalletsPerUser;
+
+    const currentGroupCount = isUsdt
+      ? allWithdrawalAccounts.filter((a) => a.method === 'USDT').length
+      : isIndiaMethod
+        ? allWithdrawalAccounts.filter((a) => a.method === 'UPI' || a.method === 'BANK').length
+        : allWithdrawalAccounts.filter((a) => a.method === 'BKASH' || a.method === 'NAGAD').length;
+
+    if (currentGroupCount >= maxAllowed) {
+      const msg =
+        maxAllowed <= 0
+          ? 'Adding this wallet type is currently disabled by administrator.'
+          : `Maximum ${maxAllowed} saved ${
+              isUsdt ? 'USDT' : isIndiaMethod ? 'India' : 'mobile'
+            } wallet(s) allowed.`;
+      setModalError(msg);
+      return;
+    }
+
+    if (
+      savedAccountsForMethod.some(
+        (a) => a.accountNumber.trim().toLowerCase() === cleanNumber.toLowerCase()
+      )
+    ) {
+      setModalError('This account is already saved.');
       return;
     }
 
     setAddingAccount(true);
     setWithdrawMsg(null);
     try {
-      const nextAcc: SavedPayoutAccount = {
-        id: `acc_${Date.now()}`,
-        method: selectedWithdrawMethod,
-        accountNumber: newAccNumber.trim(),
-        ...(newAccMeta.trim() ? { accountMeta: newAccMeta.trim() } : {}),
-        createdAt: new Date().toISOString(),
-      };
-      const updatedList = [...(user.savedAccounts || []), nextAcc].slice(-15);
-      await updateDoc(doc(db, 'users', user.uid), {
-        savedAccounts: updatedList,
-        updatedAt: serverTimestamp(),
+      const batch = writeBatch(db);
+      const newAccRef = doc(collection(db, 'users', user.uid, 'withdrawalAccounts'));
+      batch.set(newAccRef, {
+        method: androidMethod,
+        accountNumber: cleanNumber,
+        accountLabel: finalName,
+        createdAt: serverTimestamp(),
       });
-      setSelectedAccountId(nextAcc.id);
+
+      if (!lockedFullName || nameChangeAllowed) {
+        batch.update(doc(db, 'users', user.uid), {
+          lockedWalletFullName: finalName,
+          walletNameChangeAllowed: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (nameChangeAllowed && allWithdrawalAccounts.length > 0) {
+        for (const existingAcc of allWithdrawalAccounts) {
+          batch.update(doc(db, 'users', user.uid, 'withdrawalAccounts', existingAcc.id), {
+            accountLabel: finalName,
+          });
+        }
+      }
+
+      await batch.commit();
+      setSelectedAccountId(newAccRef.id);
       setNewAccNumber('');
-      setNewAccMeta('');
+      setModalError('');
       setAddAccountOpen(false);
     } catch (err) {
-      setWithdrawMsg({ type: 'err', text: err instanceof Error ? err.message : 'Unable to save payout account.' });
+      const message = err instanceof Error ? err.message : 'Unable to save payout account.';
+      setModalError(message);
     } finally {
       setAddingAccount(false);
     }
@@ -564,7 +673,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
           amount: localAmount,
           usdAmount,
           accountNumber: chosenAcc.accountNumber,
-          ...(chosenAcc.accountMeta ? { accountMeta: chosenAcc.accountMeta } : {}),
+          ...(chosenAcc.accountLabel ? { accountMeta: chosenAcc.accountLabel } : {}),
           status: 'PENDING',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -944,8 +1053,9 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
 
           {/* Channel Cards */}
           <div className="grid grid-cols-3 gap-2.5">
-            {enabledChannels.map((ch) => {
+            {enabledDepositChannels.map((ch) => {
               const active = activeDepositChannel?.method === ch.method;
+              const tabCopy = getWithdrawTabCopy(ch.method, appConfig);
               return (
                 <button
                   key={ch.method}
@@ -967,10 +1077,8 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
                   >
                     {channelIcon(ch.method)}
                   </span>
-                  <span className="text-xs font-extrabold leading-tight text-center">{ch.label}</span>
-                  {ch.method === 'usdt' && (
-                    <span className="text-[10px] font-bold text-slate-500">TRC-20</span>
-                  )}
+                  <span className="text-xs font-extrabold leading-tight text-center">{tabCopy.title}</span>
+                  <span className="text-[10px] font-bold text-slate-500">{tabCopy.subtitle}</span>
                 </button>
               );
             })}
@@ -1153,7 +1261,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
           <div ref={historySectionRef} className="bg-white rounded-3xl border border-slate-200/80 p-4 space-y-3">
             <h3 className="text-sm font-extrabold text-slate-900">Deposit History</h3>
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-              {['ALL', ...enabledChannels.map((c) => c.androidMethod)].map((m) => (
+              {['ALL', ...enabledDepositChannels.map((c) => c.androidMethod)].map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -1234,8 +1342,9 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
 
           {/* Method Cards */}
           <div className="grid grid-cols-3 gap-2.5">
-            {enabledChannels.map((ch) => {
+            {enabledWithdrawChannels.map((ch) => {
               const active = activeWithdrawChannel?.method === ch.method;
+              const tabCopy = getWithdrawTabCopy(ch.method, appConfig);
               return (
                 <button
                   key={ch.method}
@@ -1257,10 +1366,8 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
                   >
                     {channelIcon(ch.method)}
                   </span>
-                  <span className="text-xs font-extrabold">{ch.label}</span>
-                  <span className="text-[10px] font-semibold opacity-75">
-                    {ch.method === 'usdt' ? 'TRC-20' : `${user.currency} Mobile`}
-                  </span>
+                  <span className="text-xs font-extrabold">{tabCopy.title}</span>
+                  <span className="text-[10px] font-semibold opacity-75">{tabCopy.subtitle}</span>
                 </button>
               );
             })}
@@ -1277,8 +1384,12 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
             <div className="rounded-xl bg-[#FFFBEB] border border-amber-200/70 px-3 py-2 flex items-start gap-2 text-[11px] text-amber-900">
               <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706]" />
               <div>
-                <div className="font-bold">Wallet Holder: {user.nickname}</div>
-                <div className="text-amber-800/80">Saved payout wallets are bound to your account UID.</div>
+                <div className="font-bold">
+                  Wallet Holder: {lockedFullName || 'Not locked yet (set on first account)'}
+                </div>
+                <div className="text-amber-800/80">
+                  Saved payout wallets sync directly with your RWIN Android &amp; Web account.
+                </div>
               </div>
             </div>
           </div>
@@ -1299,11 +1410,11 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
           <div className="bg-white rounded-2xl border border-slate-200/80 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-extrabold text-slate-900">
-                Saved {activeWithdrawChannel?.label} Wallets
+                Saved {getWithdrawTabCopy(selectedWithdrawMethod, appConfig).title} Wallets
               </h3>
               <button
                 type="button"
-                onClick={() => setAddAccountOpen(true)}
+                onClick={openAddAccountModal}
                 className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 inline-flex items-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -1314,10 +1425,10 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
             {savedAccountsForMethod.length === 0 ? (
               <button
                 type="button"
-                onClick={() => setAddAccountOpen(true)}
+                onClick={openAddAccountModal}
                 className="w-full py-5 rounded-xl border border-dashed border-slate-300 text-xs font-semibold text-slate-500 hover:bg-slate-50"
               >
-                No saved {activeWithdrawChannel?.label} account yet. Tap + Add Account.
+                No saved {getWithdrawTabCopy(selectedWithdrawMethod, appConfig).title} account yet. Tap + Add Account.
               </button>
             ) : (
               <div className="space-y-2">
@@ -1334,7 +1445,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="text-[11px] font-bold text-slate-500 uppercase">
-                        {acc.method} · {acc.accountMeta || user.nickname}
+                        {acc.method} · {acc.accountLabel}
                       </div>
                       <div className="text-xs font-mono font-extrabold text-slate-900 break-all mt-0.5">
                         {acc.accountNumber}
@@ -1511,7 +1622,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
         </div>
       )}
 
-      {/* ================= ADD WITHDRAWAL ACCOUNT MODAL (00:19-00:20) ================= */}
+      {/* ================= ADD WITHDRAWAL ACCOUNT MODAL (1:1 Android) ================= */}
       {addAccountOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
           <form
@@ -1530,56 +1641,92 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
             </div>
 
             <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
-              {enabledChannels.map((ch) => (
-                <button
-                  key={ch.method}
-                  type="button"
-                  onClick={() => setSelectedWithdrawMethod(ch.method)}
-                  className={`py-1.5 rounded-lg text-xs font-bold transition-colors ${
-                    selectedWithdrawMethod === ch.method
-                      ? 'bg-white text-slate-950 shadow-2xs'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  {ch.label}
-                </button>
-              ))}
+              {enabledWithdrawChannels.map((ch) => {
+                const tabCopy = getWithdrawTabCopy(ch.method, appConfig);
+                return (
+                  <button
+                    key={ch.method}
+                    type="button"
+                    onClick={() => {
+                      setSelectedWithdrawMethod(ch.method);
+                      setModalError('');
+                    }}
+                    className={`py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                      selectedWithdrawMethod === ch.method
+                        ? 'bg-white text-slate-950 shadow-2xs'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {tabCopy.title}
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5 flex items-center gap-2 text-xs text-slate-600">
-              <Lock className="w-4 h-4 text-slate-400 shrink-0" />
-              <div>
-                <div className="text-[10px] text-slate-400">Account Holder Full Name</div>
-                <div className="font-bold text-slate-800">{user.nickname}</div>
+            {modalError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs font-semibold text-red-700">
+                {modalError}
               </div>
+            )}
+
+            {/* Account Holder Full Name (editable on first wallet or when walletNameChangeAllowed === true; locked thereafter) */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700">
+                Account Holder Full Name
+              </label>
+              {canEditHolderName ? (
+                <>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={80}
+                    value={holderNameInput}
+                    onChange={(e) => setHolderNameInput(e.target.value)}
+                    placeholder="Enter your real full name"
+                    className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-semibold text-slate-900 focus:border-[#F59E0B] focus:outline-none"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    {nameChangeAllowed
+                      ? 'Name update unlocked by Admin. Saving will update your holder name across wallets.'
+                      : 'Your full name locks after adding your first withdrawal wallet.'}
+                  </p>
+                </>
+              ) : (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5 flex items-center gap-2 text-xs text-slate-600">
+                  <Lock className="w-4 h-4 text-slate-400 shrink-0" />
+                  <div className="font-bold text-slate-900">{lockedFullName}</div>
+                </div>
+              )}
             </div>
 
-            <div>
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700">
+                {selectedWithdrawMethod === 'usdt'
+                  ? 'USDT (TRC-20) Wallet Address'
+                  : selectedWithdrawMethod === 'bank'
+                    ? 'Bank Account Number'
+                    : selectedWithdrawMethod === 'upi'
+                      ? 'UPI ID'
+                      : `${getWithdrawTabCopy(selectedWithdrawMethod, appConfig).title} Number`}
+              </label>
               <input
                 type="text"
                 required
+                minLength={4}
+                maxLength={120}
                 value={newAccNumber}
                 onChange={(e) => setNewAccNumber(e.target.value)}
                 placeholder={
                   selectedWithdrawMethod === 'usdt'
-                    ? 'USDT (TRC-20) Wallet Address'
+                    ? 'Enter TRC-20 address (starts with T)'
                     : selectedWithdrawMethod === 'bank'
                       ? 'Bank Account Number'
                       : selectedWithdrawMethod === 'upi'
                         ? 'UPI ID (e.g. name@upi)'
-                        : `${selectedWithdrawMethod.toUpperCase()} Account Number`
+                        : `Enter ${getWithdrawTabCopy(selectedWithdrawMethod, appConfig).title} number`
                 }
                 className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:border-[#F59E0B] focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <input
-                type="text"
-                value={newAccMeta}
-                onChange={(e) => setNewAccMeta(e.target.value)}
-                placeholder={selectedWithdrawMethod === 'bank' ? 'IFSC & Bank Name' : 'Account Note (Optional)'}
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm text-slate-900 focus:border-[#F59E0B] focus:outline-none"
               />
             </div>
 

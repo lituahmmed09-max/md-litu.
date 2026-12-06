@@ -18,6 +18,14 @@ export interface SavedPayoutAccount {
   createdAt: string;
 }
 
+export interface WithdrawalAccountDoc {
+  id: string;
+  method: AndroidPaymentMethod;
+  accountNumber: string;
+  accountLabel: string;
+  createdAt: string;
+}
+
 export interface WalletDoc {
   userId: string;
   availableBalance: number;
@@ -210,6 +218,8 @@ export interface UserProfile {
   dailyCheckInStreak?: number;
   todayWithdrawDate?: string;
   todayWithdrawCount?: number;
+  lockedWalletFullName?: string;
+  walletNameChangeAllowed?: boolean;
   savedAccounts?: SavedPayoutAccount[];
   createdAt: string;
   updatedAt: string;

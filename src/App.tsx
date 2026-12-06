@@ -43,6 +43,7 @@ import {
   normalizePaymentMethod,
   normalizeWalletDoc,
   normalizeWinningFeedItem,
+  normalizeWithdrawalAccount,
 } from './lib/androidSync';
 import { getSecondaryLanguageForCountry, getTranslations } from './lib/i18n';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -66,6 +67,7 @@ import type {
   WalletDoc,
   WingoInterval,
   WinningFeedDoc,
+  WithdrawalAccountDoc,
 } from './types/rwin';
 
 type AppTab = 'home' | 'activity' | 'wingo' | 'wallet' | 'rewards' | 'promo' | 'account';
@@ -75,6 +77,7 @@ function RwinWorkspace() {
   const [authReady, setAuthReady] = useState(false);
   const [rawProfile, setRawProfile] = useState<UserProfile | null>(null);
   const [walletDoc, setWalletDoc] = useState<WalletDoc | null>(null);
+  const [withdrawalAccounts, setWithdrawalAccounts] = useState<WithdrawalAccountDoc[]>([]);
   const [profileLoading, setProfileLoading] = useState(true);
 
   const [appConfig, setAppConfig] = useState<AppConfigDoc>(DEFAULT_APP_CONFIG);
@@ -107,6 +110,7 @@ function RwinWorkspace() {
       if (!u) {
         setRawProfile(null);
         setWalletDoc(null);
+        setWithdrawalAccounts([]);
         setProfileLoading(false);
         setOwnerMode(false);
       } else {
@@ -116,16 +120,23 @@ function RwinWorkspace() {
     return () => unsub();
   }, []);
 
-  // Real-time listeners aligned 1:1 with Android Firestore collections
+  // Core parallel listeners (`users/{uid}`, `wallets/{uid}`, `settings/app_config`, `games`, `users/{uid}/withdrawalAccounts`)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
 
     const uid = firebaseUser.uid;
     const email = (firebaseUser.email || '').toLowerCase();
 
+    // Non-blocking fallback so slow network never freezes the screen on "Loading RWIN workspace..."
+    const fastOpenTimer = window.setTimeout(() => {
+      setRawProfile((prev) => prev || normalizeUserProfile(uid, { email, country: 'BD' }, email));
+      setProfileLoading(false);
+    }, 850);
+
     const unsubUser = onSnapshot(
       doc(db, 'users', uid),
-      async (snap) => {
+      (snap) => {
+        window.clearTimeout(fastOpenTimer);
         if (snap.exists()) {
           const normalized = normalizeUserProfile(uid, snap.data() as Record<string, unknown>, email);
           setRawProfile(normalized);
@@ -134,12 +145,16 @@ function RwinWorkspace() {
           }
           setProfileLoading(false);
         } else {
-          try {
-            const isOwner = email === OWNER_EMAIL.toLowerCase();
-            const numericUid = generateNumericUid();
-            const ownCode = generateUserInviteCode();
-            const nickname = email.split('@')[0].slice(0, 20) || 'Player';
-            await setDoc(doc(db, 'users', uid), {
+          // Optimistically unlock UI while creating missing user & wallet docs in parallel
+          setRawProfile(normalizeUserProfile(uid, { email, country: 'BD' }, email));
+          setProfileLoading(false);
+
+          const isOwner = email === OWNER_EMAIL.toLowerCase();
+          const numericUid = generateNumericUid();
+          const ownCode = generateUserInviteCode();
+          const nickname = email.split('@')[0].slice(0, 20) || 'Player';
+          void Promise.all([
+            setDoc(doc(db, 'users', uid), {
               userId: uid,
               uid,
               rwinId: numericUid,
@@ -158,8 +173,8 @@ function RwinWorkspace() {
               checkInStreak: 0,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-            });
-            await setDoc(doc(db, 'wallets', uid), {
+            }),
+            setDoc(doc(db, 'wallets', uid), {
               userId: uid,
               availableBalance: 0,
               lockedBalance: 0,
@@ -173,18 +188,14 @@ function RwinWorkspace() {
               withdrawTurnoverRequired: 0,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-            });
-          } catch (err) {
-            console.warn('Profile/wallet bootstrap skipped:', err);
-            setRawProfile(
-              normalizeUserProfile(uid, { email, country: 'BD' }, email)
-            );
-          }
-          setProfileLoading(false);
+            }),
+          ]).catch((err) => console.warn('Profile/wallet bootstrap skipped:', err));
         }
       },
       (err) => {
+        window.clearTimeout(fastOpenTimer);
         console.warn('users snapshot warning:', err);
+        setRawProfile((prev) => prev || normalizeUserProfile(uid, { email, country: 'BD' }, email));
         setProfileLoading(false);
       }
     );
@@ -201,6 +212,18 @@ function RwinWorkspace() {
       (err) => console.warn('wallets snapshot warning:', err)
     );
 
+    const unsubWithdrawalAccounts = onSnapshot(
+      collection(db, 'users', uid, 'withdrawalAccounts'),
+      (snap) => {
+        setWithdrawalAccounts(
+          snap.docs
+            .map((d) => normalizeWithdrawalAccount(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        );
+      },
+      (err) => console.warn('withdrawalAccounts snapshot warning:', err)
+    );
+
     const unsubAppConfig = onSnapshot(
       doc(db, 'settings', 'app_config'),
       (snap) => {
@@ -209,16 +232,6 @@ function RwinWorkspace() {
         }
       },
       (err) => console.warn('settings/app_config snapshot warning:', err)
-    );
-
-    const unsubPaymentMethods = onSnapshot(
-      collection(db, 'paymentMethods'),
-      (snap) => {
-        setPaymentMethods(
-          snap.docs.map((d) => normalizePaymentMethod(d.id, d.data() as Record<string, unknown>))
-        );
-      },
-      (err) => console.warn('paymentMethods snapshot warning:', err)
     );
 
     const unsubGames = onSnapshot(
@@ -233,60 +246,87 @@ function RwinWorkspace() {
       (err) => console.warn('games snapshot warning:', err)
     );
 
-    const unsubPromos = onSnapshot(
-      collection(db, 'promotions'),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
-            const r = d.data() as Record<string, unknown>;
-            return {
-              id: String(r.id || d.id),
-              title: String(r.title || 'Promotion'),
-              subtitle: String(r.subtitle || r.description || ''),
-              country: (r.country === 'BD' || r.country === 'IN' ? r.country : 'ALL') as PromotionItem['country'],
-              active: r.active !== false && r.enabled !== false,
-              createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date().toISOString(),
-            };
-          })
-          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        setPromotions(list);
-      },
-      (err) => console.warn('promotions snapshot warning:', err)
-    );
-
-    const unsubWinningFeed = onSnapshot(
-      collection(db, 'winningFeed'),
-      (snap) => {
-        setWinningFeedItems(
-          snap.docs
-            .map((d) => normalizeWinningFeedItem(d.id, d.data() as Record<string, unknown>))
-            .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt.localeCompare(a.updatedAt))
-        );
-      },
-      (err) => console.warn('winningFeed snapshot warning:', err)
-    );
-
-    const unsubLeaderboard = onSnapshot(
-      collection(db, 'leaderboard'),
-      (snap) => {
-        setLeaderboardItems(
-          snap.docs
-            .map((d) => normalizeLeaderboardEntry(d.id, d.data() as Record<string, unknown>))
-            .sort((a, b) => b.todayTradeVolume - a.todayTradeVolume || b.fullBalance - a.fullBalance)
-        );
-      },
-      (err) => console.warn('leaderboard snapshot warning:', err)
-    );
-
     return () => {
+      window.clearTimeout(fastOpenTimer);
       unsubUser();
       unsubWallet();
+      unsubWithdrawalAccounts();
       unsubAppConfig();
-      unsubPaymentMethods();
       unsubGames();
-      unsubPromos();
-      unsubWinningFeed();
-      unsubLeaderboard();
+    };
+  }, [authReady, firebaseUser]);
+
+  // Deferred background listeners for secondary feeds & payment channels (non-blocking)
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+
+    let cancelled = false;
+    let unsubs: (() => void)[] = [];
+
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const unsubPaymentMethods = onSnapshot(
+        collection(db, 'paymentMethods'),
+        (snap) => {
+          setPaymentMethods(
+            snap.docs.map((d) => normalizePaymentMethod(d.id, d.data() as Record<string, unknown>))
+          );
+        },
+        (err) => console.warn('paymentMethods snapshot warning:', err)
+      );
+
+      const unsubPromos = onSnapshot(
+        collection(db, 'promotions'),
+        (snap) => {
+          const list = snap.docs
+            .map((d) => {
+              const r = d.data() as Record<string, unknown>;
+              return {
+                id: String(r.id || d.id),
+                title: String(r.title || 'Promotion'),
+                subtitle: String(r.subtitle || r.description || ''),
+                country: (r.country === 'BD' || r.country === 'IN' ? r.country : 'ALL') as PromotionItem['country'],
+                active: r.active !== false && r.enabled !== false,
+                createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date().toISOString(),
+              };
+            })
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          setPromotions(list);
+        },
+        (err) => console.warn('promotions snapshot warning:', err)
+      );
+
+      const unsubWinningFeed = onSnapshot(
+        collection(db, 'winningFeed'),
+        (snap) => {
+          setWinningFeedItems(
+            snap.docs
+              .map((d) => normalizeWinningFeedItem(d.id, d.data() as Record<string, unknown>))
+              .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt.localeCompare(a.updatedAt))
+          );
+        },
+        (err) => console.warn('winningFeed snapshot warning:', err)
+      );
+
+      const unsubLeaderboard = onSnapshot(
+        collection(db, 'leaderboard'),
+        (snap) => {
+          setLeaderboardItems(
+            snap.docs
+              .map((d) => normalizeLeaderboardEntry(d.id, d.data() as Record<string, unknown>))
+              .sort((a, b) => b.todayTradeVolume - a.todayTradeVolume || b.fullBalance - a.fullBalance)
+          );
+        },
+        (err) => console.warn('leaderboard snapshot warning:', err)
+      );
+
+      unsubs = [unsubPaymentMethods, unsubPromos, unsubWinningFeed, unsubLeaderboard];
+    }, 50);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      unsubs.forEach((fn) => fn());
     };
   }, [authReady, firebaseUser]);
 
@@ -538,6 +578,7 @@ function RwinWorkspace() {
           <WingoArena
             user={userProfile}
             globalConfig={globalConfig}
+            gamesConfig={gamesConfig}
             language={effectiveLang}
             activeInterval={wingoInterval}
             onChangeInterval={setWingoInterval}
@@ -554,6 +595,7 @@ function RwinWorkspace() {
             user={userProfile}
             countryConfig={activeCountryConfig}
             appConfig={appConfig}
+            withdrawalAccounts={withdrawalAccounts}
             language={effectiveLang}
             initialMode={walletMode}
             onBack={() => setActiveTab('home')}
