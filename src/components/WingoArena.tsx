@@ -1079,14 +1079,14 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             </button>
           </div>
 
-          {/* 0 - 9 Number Grid with 3D Casino-Chip Balls */}
-          <div className="mt-3 grid grid-cols-5 gap-2 bg-[#F4F5F7] p-2.5 sm:p-3 rounded-2xl border border-slate-200/70">
+          {/* 0 - 9 Number Grid with 3D Lottery Balls */}
+          <div className="mt-3 grid grid-cols-5 gap-2 sm:gap-2.5 bg-[#F3F4F6] p-2.5 sm:p-3 rounded-2xl">
             {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
               <button
                 key={num}
                 type="button"
                 onClick={() => openSlip('NUMBER', String(num))}
-                className="flex flex-col items-center justify-center py-0.5 rounded-xl hover:bg-white/80 transition-all active:scale-95"
+                className="flex items-center justify-center p-0.5 rounded-full hover:scale-105 transition-transform active:scale-95"
               >
                 <WingoChipBall number={num} size="lg" />
               </button>
