@@ -238,9 +238,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   // --- Promos & Gifts State ---
   const [newPromoModalOpen, setNewPromoModalOpen] = useState(false);
   const [newCodeValue, setNewCodeValue] = useState(() => generate20CharPromoCode());
-  const [promoAmtBD, setPromoAmtBD] = useState('50');
-  const [promoAmtIN, setPromoAmtIN] = useState('50');
-  const [promoCountry, setPromoCountry] = useState<'ALL' | CountryCode>('ALL');
+  const [promoRewardAmount, setPromoRewardAmount] = useState('50');
   const [promoMaxUses, setPromoMaxUses] = useState('100');
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
@@ -251,7 +249,10 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
 
   const [promoTitle, setPromoTitle] = useState('');
   const [promoSubtitle, setPromoSubtitle] = useState('');
-  const [promoBannerCountry, setPromoBannerCountry] = useState<'ALL' | CountryCode>('ALL');
+  const [promoCategory, setPromoCategory] = useState('Bonus');
+  const [promoRewardAmt, setPromoRewardAmt] = useState('0');
+  const [promoMinBet, setPromoMinBet] = useState('0');
+  const [promoDetails, setPromoDetails] = useState('');
 
   // --- Support State ---
   const [replyMap, setReplyMap] = useState<Record<string, string>>({});
@@ -625,32 +626,37 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   const handleCreateGiftCode = async (e: React.FormEvent) => {
     e.preventDefault();
     const code = newCodeValue.trim().toUpperCase();
-    if (code.length < 6) {
-      onError(new Error('Gift code must be at least 6 characters.'), 'giftCodes');
+    if (!/^[A-Z0-9_-]{3,30}$/.test(code)) {
+      onError(new Error('Gift code must be 3–30 characters (A-Z, 0-9, _, -).'), 'giftCodes');
+      return;
+    }
+    const rewardAmount = round2(Number(promoRewardAmount));
+    if (!Number.isFinite(rewardAmount) || rewardAmount <= 0 || rewardAmount > 50000) {
+      onError(new Error('Reward amount must be > 0 and <= 50,000.'), 'giftCodes');
+      return;
+    }
+    const maxUses = Math.trunc(Number(promoMaxUses));
+    if (!Number.isFinite(maxUses) || maxUses < 1 || maxUses > 100000) {
+      onError(new Error('Max uses must be an integer between 1 and 100,000.'), 'giftCodes');
       return;
     }
     try {
-      const amtBd = Math.max(0, Number(promoAmtBD) || 0);
-      const amtIn = Math.max(0, Number(promoAmtIN) || 0);
-      const maxUses = Math.max(1, Math.trunc(Number(promoMaxUses) || 1));
       const batch = writeBatch(db);
       batch.set(doc(db, 'giftCodes', code), {
         code,
-        amountBD: amtBd,
-        amountIN: amtIn,
-        rewardAmount: amtBd,
-        country: promoCountry,
+        rewardAmount,
         maxUses,
         usedCount: 0,
         active: true,
         createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
       addAdminLogToBatch(
         batch,
         'CREATE_GIFT_CODE',
         'giftCode',
         code,
-        `Created ${code} (${promoCountry}) BD:${amtBd} IN:${amtIn} Max:${maxUses}`
+        `Reward ${rewardAmount} x${maxUses}`
       );
       await batch.commit();
       await copyVal(code, code);
@@ -702,21 +708,34 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
 
   const handleCreatePromotion = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!promoTitle.trim()) return;
+    const title = promoTitle.trim();
+    if (!title) return;
     try {
+      const subtitle = promoSubtitle.trim() || 'Limited time platform campaign.';
+      const category = promoCategory.trim() || 'Bonus';
+      const rewardAmount = Math.max(0, round2(Number(promoRewardAmt) || 0));
+      const minBetRequired = Math.max(0, round2(Number(promoMinBet) || 0));
+      const details = promoDetails.trim();
       const promoRef = doc(collection(db, 'promotions'));
       const batch = writeBatch(db);
       batch.set(promoRef, {
-        title: promoTitle.trim(),
-        subtitle: promoSubtitle.trim() || 'Limited time platform campaign.',
-        country: promoBannerCountry,
-        active: true,
+        title,
+        subtitle,
+        category,
+        rewardAmount,
+        minBetRequired,
+        details,
+        enabled: true,
         createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
-      addAdminLogToBatch(batch, 'CREATE_PROMOTION', 'promotion', promoRef.id, promoTitle.trim());
+      addAdminLogToBatch(batch, 'CREATE_PROMOTION', 'promotion', promoRef.id, title);
       await batch.commit();
       setPromoTitle('');
       setPromoSubtitle('');
+      setPromoDetails('');
+      setPromoRewardAmt('0');
+      setPromoMinBet('0');
       onSuccess('Promotion published.');
     } catch (err) {
       onError(err, 'promotions');
@@ -726,8 +745,11 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   const handleTogglePromotion = async (p: PromotionItem) => {
     try {
       const batch = writeBatch(db);
-      batch.update(doc(db, 'promotions', p.id), { active: !p.active });
-      addAdminLogToBatch(batch, 'TOGGLE_PROMOTION', 'promotion', p.id, `${p.title} active=${!p.active}`);
+      batch.update(doc(db, 'promotions', p.id), {
+        enabled: !p.active,
+        updatedAt: serverTimestamp(),
+      });
+      addAdminLogToBatch(batch, 'TOGGLE_PROMOTION', 'promotion', p.id, `${p.title} enabled=${!p.active}`);
       await batch.commit();
       onSuccess(`Promotion "${p.title}" updated.`);
     } catch (err) {
@@ -749,11 +771,14 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
 
   const handleResolveSupport = async (req: SupportRequest, nextStatus: 'RESOLVED' | 'REJECTED') => {
     try {
-      const reply = (replyMap[req.id] || '').trim() || (nextStatus === 'RESOLVED' ? 'Resolved by support.' : 'Request declined.');
+      const reply =
+        (replyMap[req.id] || '').trim() ||
+        (nextStatus === 'RESOLVED' ? 'Resolved by support.' : 'Request declined.');
       const batch = writeBatch(db);
       batch.update(doc(db, 'serviceRequests', req.id), {
         status: nextStatus,
-        adminReply: reply,
+        adminRemarks: reply,
+        processedBy: adminUser.uid,
         updatedAt: serverTimestamp(),
       });
       addAdminLogToBatch(
@@ -1711,9 +1736,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
   }
 
   if (activeTab === 'promos') {
-    const visibleCodes = promoCodes.filter(
-      (c) => countryFilter === 'ALL' || c.country === 'ALL' || c.country === countryFilter
-    );
+    const visibleCodes = promoCodes;
     return (
       <div className="space-y-5">
         {/* Gift Code Manager */}
@@ -1741,34 +1764,37 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
             {visibleCodes.length === 0 ? (
               <p className="text-xs text-slate-400 py-6 text-center">No gift codes created yet.</p>
             ) : (
-              visibleCodes.map((c) => (
-                <div key={c.code} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-mono font-extrabold text-slate-900">{c.code}</div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">
-                      BD: ৳{c.amountBD} · IN: ₹{c.amountIN} · Region: {c.country} · Uses: {c.usedCount}/{c.maxUses}
+              visibleCodes.map((c) => {
+                const rewardVal = c.rewardAmount ?? c.amountBD;
+                return (
+                  <div key={c.code} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-mono font-extrabold text-slate-900">{c.code}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        Reward: {rewardVal} · Uses: {c.usedCount}/{c.maxUses} · {c.active ? 'Active' : 'Inactive'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => copyVal(c.code, c.code)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 flex items-center gap-1"
+                      >
+                        {copiedCode === c.code ? <Check className="w-3.5 h-3.5 text-[#16A34A]" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedCode === c.code ? 'Copied' : 'Copy'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteGiftCode(c.code)}
+                        className="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => copyVal(c.code, c.code)}
-                      className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 flex items-center gap-1"
-                    >
-                      {copiedCode === c.code ? <Check className="w-3.5 h-3.5 text-[#16A34A]" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedCode === c.code ? 'Copied' : 'Copy'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteGiftCode(c.code)}
-                      className="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold flex items-center gap-1"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Delete</span>
-                    </button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -1837,14 +1863,23 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
           <div className="bg-white rounded-3xl border border-slate-200/80 p-5 space-y-4">
             <h3 className="text-base font-extrabold text-slate-900">Promotions</h3>
             <form onSubmit={handleCreatePromotion} className="space-y-2.5">
-              <input
-                type="text"
-                required
-                value={promoTitle}
-                onChange={(e) => setPromoTitle(e.target.value)}
-                placeholder="Promotion title"
-                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
-              />
+              <div className="grid grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  required
+                  value={promoTitle}
+                  onChange={(e) => setPromoTitle(e.target.value)}
+                  placeholder="Promotion title"
+                  className="col-span-2 h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                />
+                <input
+                  type="text"
+                  value={promoCategory}
+                  onChange={(e) => setPromoCategory(e.target.value)}
+                  placeholder="Category"
+                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
+                />
+              </div>
               <input
                 type="text"
                 value={promoSubtitle}
@@ -1852,39 +1887,65 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
                 placeholder="Subtitle / description"
                 className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
               />
-              <div className="flex gap-2">
-                <select
-                  value={promoBannerCountry}
-                  onChange={(e) => setPromoBannerCountry(e.target.value as 'ALL' | CountryCode)}
-                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
-                >
-                  <option value="ALL">All Countries</option>
-                  <option value="BD">Bangladesh</option>
-                  <option value="IN">India</option>
-                </select>
-                <button
-                  type="submit"
-                  className="flex-1 h-10 rounded-xl bg-slate-900 text-white text-xs font-bold"
-                >
-                  Publish Promotion
-                </button>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Reward Amount</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={promoRewardAmt}
+                    onChange={(e) => setPromoRewardAmt(e.target.value)}
+                    className="w-full h-9 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Min Bet Required</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={promoMinBet}
+                    onChange={(e) => setPromoMinBet(e.target.value)}
+                    className="w-full h-9 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
               </div>
+              <input
+                type="text"
+                value={promoDetails}
+                onChange={(e) => setPromoDetails(e.target.value)}
+                placeholder="Campaign rules / details (optional)"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+              />
+              <button
+                type="submit"
+                className="w-full h-10 rounded-xl bg-slate-900 text-white text-xs font-bold"
+              >
+                Publish Promotion
+              </button>
             </form>
 
             <div className="divide-y divide-slate-100 max-h-44 overflow-y-auto">
               {promotions.map((p) => (
                 <div key={p.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
-                  <div>
-                    <div className="font-bold text-slate-900">{p.title}</div>
-                    <div className="text-[11px] text-slate-500">{p.country}</div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 truncate">{p.title}</div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {p.category || 'Bonus'}
+                      {p.rewardAmount ? ` · Reward ${p.rewardAmount}` : ''}
+                      {p.minBetRequired ? ` · Min Bet ${p.minBetRequired}` : ''}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => handleTogglePromotion(p)}
-                      className="px-2 py-1 rounded bg-slate-100 text-[11px] font-bold"
+                      className={`px-2 py-1 rounded text-[11px] font-bold ${
+                        p.active ? 'bg-emerald-50 text-[#16A34A]' : 'bg-slate-100 text-slate-600'
+                      }`}
                     >
-                      {p.active ? 'Active' : 'Paused'}
+                      {p.active ? 'Enabled' : 'Paused'}
                     </button>
                     <button
                       type="button"
@@ -1919,7 +1980,7 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">New Code (20 chars)</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Gift Code (3–30 chars)</label>
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -1949,45 +2010,26 @@ export const OwnerSubPanels: React.FC<OwnerSubPanelsProps> = ({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Amount BD (৳)</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Reward Amount *</label>
                   <input
                     type="number"
-                    min={0}
-                    value={promoAmtBD}
-                    onChange={(e) => setPromoAmtBD(e.target.value)}
+                    min={0.01}
+                    max={50000}
+                    step="any"
+                    required
+                    value={promoRewardAmount}
+                    onChange={(e) => setPromoRewardAmount(e.target.value)}
                     className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Amount IN (₹)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={promoAmtIN}
-                    onChange={(e) => setPromoAmtIN(e.target.value)}
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Region</label>
-                  <select
-                    value={promoCountry}
-                    onChange={(e) => setPromoCountry(e.target.value as 'ALL' | CountryCode)}
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
-                  >
-                    <option value="ALL">All Countries</option>
-                    <option value="BD">Bangladesh</option>
-                    <option value="IN">India</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Max Uses</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Max Uses *</label>
                   <input
                     type="number"
                     min={1}
+                    max={100000}
+                    step={1}
+                    required
                     value={promoMaxUses}
                     onChange={(e) => setPromoMaxUses(e.target.value)}
                     className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono font-bold"

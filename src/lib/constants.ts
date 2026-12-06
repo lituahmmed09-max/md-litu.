@@ -478,25 +478,38 @@ export function normalizeUserProfile(
     raw.referralCode || raw.inviteCode || `RW${fallbackNumeric.slice(-6)}`
   ).toUpperCase();
   const rawNickname = String(
-    raw.nickname || raw.displayName || raw.name || (email ? email.split('@')[0] : '') || 'Player'
+    raw.displayName || raw.nickname || raw.name || (email ? email.split('@')[0] : '') || 'Player'
   ).trim();
   const nickname = (rawNickname.length >= 2 ? rawNickname : `RWIN${fallbackNumeric.slice(-4)}`).slice(0, 40);
+  const resolvedAvatar =
+    typeof raw.photoUrl === 'string' && raw.photoUrl.trim()
+      ? raw.photoUrl.trim()
+      : typeof raw.avatarUrl === 'string' && raw.avatarUrl.trim()
+        ? raw.avatarUrl.trim()
+        : AVATAR_PRESETS[0].url;
+  const resolvedReferredBy =
+    typeof raw.referredBy === 'string' && raw.referredBy.trim()
+      ? raw.referredBy.trim()
+      : typeof raw.referredByUid === 'string' && raw.referredByUid.trim()
+        ? raw.referredByUid.trim()
+        : '';
 
   return {
     uid,
     numericUid: fallbackNumeric,
     email,
     nickname,
-    avatarUrl: typeof raw.avatarUrl === 'string' && raw.avatarUrl ? raw.avatarUrl : AVATAR_PRESETS[0].url,
+    avatarUrl: resolvedAvatar,
     country,
     currency,
     language: raw.language === 'BN' || raw.language === 'HI' || raw.language === 'EN' ? raw.language : 'EN',
     role: isOwner ? 'SUPER_ADMIN' : 'user',
     status: String(raw.status || '').toLowerCase() === 'suspended' ? 'suspended' : 'active',
     inviteCode,
-    ...(raw.referredByUid ? { referredByUid: String(raw.referredByUid) } : {}),
+    ...(resolvedReferredBy ? { referredBy: resolvedReferredBy, referredByUid: resolvedReferredBy } : {}),
     ...(raw.referredByCode ? { referredByCode: String(raw.referredByCode) } : {}),
     referralChain: Array.isArray(raw.referralChain) ? raw.referralChain.map(String) : [],
+    profileCompleted: raw.profileCompleted === true,
     balance: Number(raw.availableBalance ?? raw.balance ?? raw.walletBalance ?? 0) || 0,
     lockedBalance: Number(raw.lockedBalance ?? 0) || 0,
     vaultBalance: Number(raw.vaultBalance ?? raw.safeBalance ?? 0) || 0,

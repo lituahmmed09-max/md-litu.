@@ -6,7 +6,6 @@ import {
   query,
   runTransaction,
   serverTimestamp,
-  setDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -37,12 +36,17 @@ import {
   round2,
 } from '../lib/constants';
 import {
+  compressImageToDataUrl,
+  generateOrderNumber,
+  isPermissionDeniedError,
   normalizeAndroidMethod,
   normalizeDeposit,
   normalizeTransaction,
   normalizeWalletDoc,
   normalizeWithdrawal,
   normalizeWithdrawalAccount,
+  sanitizeTxId,
+  updateUserDocWithRepair,
 } from '../lib/androidSync';
 import { getTranslations } from '../lib/i18n';
 import type {
@@ -82,38 +86,6 @@ function getWithdrawTabCopy(method: PaymentMethod, cfg: AppConfigDoc): { title: 
   if (method === 'upi') return { title: 'UPI', subtitle: 'INR UPI' };
   if (method === 'bank') return { title: 'Bank', subtitle: 'IMPS / NEFT' };
   return { title: 'USDT', subtitle: cfg.usdtWalletSubtitle || 'USDT (TRC-20)' };
-}
-
-async function compressImageToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const maxDim = 900;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const ratio = Math.min(maxDim / width, maxDim / height);
-          width = Math.round(width * ratio);
-          height = Math.round(height * ratio);
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Canvas unavailable'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.65));
-      };
-      img.onerror = () => reject(new Error('Invalid image file'));
-      img.src = String(reader.result);
-    };
-    reader.onerror = () => reject(new Error('Failed to read file'));
-    reader.readAsDataURL(file);
-  });
 }
 
 function CircularRing({ pct, color, label, sub }: { pct: number; color: string; label: string; sub: string }) {
@@ -221,6 +193,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const [depositAmount, setDepositAmount] = useState('');
   const [depositTxId, setDepositTxId] = useState('');
   const [depositNote, setDepositNote] = useState('');
+  const [senderUsdtAddress, setSenderUsdtAddress] = useState('');
   const [receiptDataUrl, setReceiptDataUrl] = useState('');
   const [depositBusy, setDepositBusy] = useState(false);
   const [depositMsg, setDepositMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -239,6 +212,12 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const [addingAccount, setAddingAccount] = useState(false);
   const [withdrawBusy, setWithdrawBusy] = useState(false);
   const [withdrawMsg, setWithdrawMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    setDepositMsg(null);
+    setWithdrawMsg(null);
+    setModalError('');
+  }, [tab, selectedDepositMethod, selectedWithdrawMethod]);
 
   // Records state
   const [deposits, setDeposits] = useState<DepositOrder[]>([]);
@@ -356,7 +335,15 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   }, [activeWithdrawChannel]);
 
   const todayLocalDate = getLocalDateString(user.country);
-  const withdrawalsUsedToday = user.todayWithdrawDate === todayLocalDate ? user.todayWithdrawCount || 0 : 0;
+  const withdrawalsUsedToday = useMemo(
+    () =>
+      withdrawals.filter(
+        (w) =>
+          w.status !== 'REJECTED' &&
+          getLocalDateString(user.country, new Date(w.createdAt)) === todayLocalDate
+      ).length,
+    [todayLocalDate, user.country, withdrawals]
+  );
   const maxDailyWithdrawals = countryConfig.maxDailyWithdrawals || 3;
 
   const copyText = async (text: string, key: string) => {
@@ -372,11 +359,15 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const handleReceiptUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setDepositMsg(null);
     try {
-      const compressed = await compressImageToDataUrl(file);
+      const compressed = await compressImageToDataUrl(file, 320000);
       setReceiptDataUrl(compressed);
-    } catch {
-      setDepositMsg({ type: 'err', text: 'Could not process image.' });
+    } catch (err) {
+      setDepositMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not process image.',
+      });
     }
   };
 
@@ -396,8 +387,27 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       setDepositMsg({ type: 'err', text: `Amount must be between ${rangeText}.` });
       return;
     }
-    if (!isDepositUsdt && depositTxId.trim().length < 3) {
-      setDepositMsg({ type: 'err', text: 'Please enter a valid External TxID / Reference.' });
+
+    const cleanSenderUsdt = senderUsdtAddress.trim();
+    if (isDepositUsdt) {
+      if (cleanSenderUsdt.length < 6) {
+        setDepositMsg({
+          type: 'err',
+          text: 'Please enter your Sender USDT (TRC-20) wallet address (minimum 6 characters).',
+        });
+        return;
+      }
+      if (!receiptDataUrl) {
+        setDepositMsg({ type: 'err', text: 'Please upload your USDT payment screenshot.' });
+        return;
+      }
+    } else if (depositTxId.trim().length < 3) {
+      setDepositMsg({ type: 'err', text: 'Please enter a valid TransactionID / TxHash.' });
+      return;
+    }
+
+    if (receiptDataUrl && receiptDataUrl.length > 320000) {
+      setDepositMsg({ type: 'err', text: 'Screenshot is too large. Please select a smaller image.' });
       return;
     }
 
@@ -406,40 +416,60 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
 
     setDepositBusy(true);
     try {
-      const depId = `dep_${user.uid.slice(0, 6)}_${Date.now()}`;
-      const orderNo = `RC${Date.now().toString().slice(-8)}${Math.floor(10 + Math.random() * 89)}`;
-      const txRefVal = depositTxId.trim() || depositNote.trim() || `USDT-${orderNo}`;
+      const orderNumber = generateOrderNumber('RC');
+      const method = activeDepositChannel.androidMethod;
+      const externalTxId = isDepositUsdt ? orderNumber : depositTxId.trim();
+      const sanitizedTx = sanitizeTxId(externalTxId);
+      if (!sanitizedTx) {
+        throw new Error('Transaction ID contains invalid characters.');
+      }
 
-      await setDoc(doc(db, 'deposits', depId), {
-        id: depId,
-        orderNo,
-        userId: user.uid,
-        numericUid: user.numericUid,
-        nickname: user.nickname,
-        country: user.country,
-        currency: user.currency,
-        method: activeDepositChannel.androidMethod,
-        channel: activeDepositChannel.channel,
-        amount: localAmount,
-        usdAmount,
-        trxId: txRefVal,
-        txId: txRefVal,
-        ...(depositNote.trim() ? { adminNote: depositNote.trim().slice(0, 200) } : {}),
-        ...(receiptDataUrl ? { receiptDataUrl } : {}),
-        status: 'PENDING',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const receiptSummary = isDepositUsdt
+        ? `Sender USDT: ${cleanSenderUsdt} • $${usdAmount} @ ${usdtDepRate} • Screenshot attached`
+        : `TxID: ${externalTxId}${depositNote.trim() ? ` • ${depositNote.trim().slice(0, 120)}` : ''}${receiptDataUrl ? ' • Screenshot attached' : ''}`;
+
+      await runTransaction(db, async (tx) => {
+        const indexRef = doc(db, 'depositTxIndex', `${method}_${sanitizedTx}`);
+        const indexSnap = await tx.get(indexRef);
+        if (indexSnap.exists()) {
+          throw new Error('This Transaction ID has already been submitted.');
+        }
+
+        const depRef = doc(collection(db, 'deposits'));
+        tx.set(indexRef, {
+          userId: user.uid,
+          depositId: depRef.id,
+          externalTxId,
+          createdAt: serverTimestamp(),
+        });
+
+        tx.set(depRef, {
+          userId: user.uid,
+          userDisplayName: user.nickname,
+          country: user.country,
+          method,
+          orderNumber,
+          externalTxId,
+          amount: localAmount,
+          ...(isDepositUsdt ? { usdAmount, exchangeRate: usdtDepRate } : {}),
+          receiptSummary,
+          ...(receiptDataUrl ? { receiptImageBase64: receiptDataUrl } : {}),
+          status: 'PENDING',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       });
 
       setDepositAmount('');
       setDepositTxId('');
       setDepositNote('');
+      setSenderUsdtAddress('');
       setReceiptDataUrl('');
       setDepositMsg({
         type: 'ok',
         text: isDepositUsdt
-          ? `Deposit ${orderNo} (${formatUsd(usdAmount)} ≈ ${formatCurrency(localAmount, user.country)}) submitted.`
-          : `Deposit order ${orderNo} submitted for verification.`,
+          ? `Deposit ${orderNumber} (${formatUsd(usdAmount)} ≈ ${formatCurrency(localAmount, user.country)}) submitted.`
+          : `Deposit order ${orderNumber} submitted for verification.`,
       });
     } catch (err) {
       setDepositMsg({ type: 'err', text: err instanceof Error ? err.message : 'Failed to submit deposit.' });
@@ -514,7 +544,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
 
     setAddingAccount(true);
     setWithdrawMsg(null);
-    try {
+    const runAccountBatch = async () => {
       const batch = writeBatch(db);
       const newAccRef = doc(collection(db, 'users', user.uid, 'withdrawalAccounts'));
       batch.set(newAccRef, {
@@ -541,7 +571,19 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       }
 
       await batch.commit();
-      setSelectedAccountId(newAccRef.id);
+      return newAccRef.id;
+    };
+
+    try {
+      let createdAccId = '';
+      try {
+        createdAccId = await runAccountBatch();
+      } catch (err) {
+        if (!isPermissionDeniedError(err)) throw err;
+        await updateUserDocWithRepair(user.uid, {}, user.email);
+        createdAccId = await runAccountBatch();
+      }
+      setSelectedAccountId(createdAccId);
       setNewAccNumber('');
       setModalError('');
       setAddAccountOpen(false);
@@ -565,7 +607,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       setWithdrawMsg({ type: 'err', text: 'Account is suspended.' });
       return;
     }
-    if ((user.turnoverRequired || 0) > 0) {
+    if ((user.turnoverRequired || 0) > 0.01) {
       setWithdrawMsg({
         type: 'err',
         text: `Remaining turnover requirement: ${formatCurrency(user.turnoverRequired, user.country)}`,
@@ -605,8 +647,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
 
     setWithdrawBusy(true);
     try {
-      const wdId = `wd_${user.uid.slice(0, 6)}_${Date.now()}`;
-      const orderNo = `WD${Date.now().toString().slice(-8)}${Math.floor(10 + Math.random() * 89)}`;
+      const orderNumber = generateOrderNumber('WD');
 
       await runTransaction(db, async (tx) => {
         const userRef = doc(db, 'users', user.uid);
@@ -616,26 +657,27 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
         const uData = normalizeUserProfile(user.uid, uSnap.data() as Record<string, unknown>, user.email);
         const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
 
-        const usedToday = uData.todayWithdrawDate === todayLocalDate ? uData.todayWithdrawCount || 0 : 0;
-        if (usedToday >= maxDailyWithdrawals) {
-          throw new Error('Daily withdrawal count limit reached.');
+        if (uData.status === 'suspended') {
+          throw new Error('Account is suspended.');
         }
 
         const availBefore = wSnap.exists() ? wData.availableBalance : uData.balance;
         if (availBefore < localAmount) {
           throw new Error('Insufficient wallet balance.');
         }
-        if (wData.withdrawTurnoverRequired > 0) {
+        if (wData.withdrawTurnoverRequired > 0.01) {
           throw new Error(`Remaining turnover requirement: ${formatCurrency(wData.withdrawTurnoverRequired, user.country)}`);
         }
 
         const availAfter = round2(availBefore - localAmount);
+        const lockedAfter = round2(wData.lockedBalance + localAmount);
         const totalBefore = wSnap.exists() ? wData.totalBalance : availBefore;
-        const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
+        const totalAfter = round2(availAfter + lockedAfter + wData.vaultBalance);
 
         if (wSnap.exists()) {
           tx.update(walletRef, {
             availableBalance: availAfter,
+            lockedBalance: lockedAfter,
             totalBalance: totalAfter,
             updatedAt: serverTimestamp(),
           });
@@ -643,37 +685,31 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
           tx.set(walletRef, {
             userId: user.uid,
             availableBalance: availAfter,
-            lockedBalance: 0,
+            lockedBalance: lockedAfter,
             vaultBalance: 0,
             totalBalance: totalAfter,
             totalDeposit: 0,
             totalWithdrawal: 0,
             totalProfit: 0,
+            totalLoss: 0,
+            totalBetVolume: 0,
             withdrawTurnoverRequired: 0,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         }
 
-        tx.update(userRef, {
-          todayWithdrawDate: todayLocalDate,
-          todayWithdrawCount: usedToday + 1,
-          updatedAt: serverTimestamp(),
-        });
-
-        tx.set(doc(db, 'withdrawals', wdId), {
-          id: wdId,
-          orderNo,
+        const wdRef = doc(collection(db, 'withdrawals'));
+        tx.set(wdRef, {
           userId: user.uid,
-          numericUid: uData.numericUid,
-          nickname: uData.nickname,
+          userDisplayName: uData.nickname,
           country: uData.country,
-          currency: uData.currency,
           method: activeWithdrawChannel.androidMethod,
-          amount: localAmount,
-          usdAmount,
           accountNumber: chosenAcc.accountNumber,
-          ...(chosenAcc.accountLabel ? { accountMeta: chosenAcc.accountLabel } : {}),
+          accountLabel: chosenAcc.accountLabel || '',
+          orderNumber,
+          amount: localAmount,
+          ...(isWithdrawUsdt ? { usdAmount, exchangeRate: usdtWdRate } : {}),
           status: 'PENDING',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -686,14 +722,23 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
           amount: localAmount,
           balanceBefore: totalBefore,
           balanceAfter: totalAfter,
-          referenceId: wdId,
-          note: `Withdrawal ${orderNo} (${activeWithdrawChannel.label})`,
+          referenceId: wdRef.id,
+          note: `Withdrawal ${orderNumber} (${activeWithdrawChannel.label})`,
+          createdAt: serverTimestamp(),
+        });
+
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: user.uid,
+          title: 'Withdrawal Requested',
+          message: `Your withdrawal ${orderNumber} of ${formatCurrency(localAmount, uData.country)} is pending review.`,
+          type: 'WITHDRAWAL',
+          read: false,
           createdAt: serverTimestamp(),
         });
       });
 
       setWithdrawAmount('');
-      setWithdrawMsg({ type: 'ok', text: `Withdrawal order ${orderNo} submitted.` });
+      setWithdrawMsg({ type: 'ok', text: `Withdrawal order ${orderNumber} submitted.` });
     } catch (err) {
       setWithdrawMsg({ type: 'err', text: err instanceof Error ? err.message : 'Withdrawal failed.' });
     } finally {
@@ -1209,32 +1254,74 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
               )}
             </div>
 
-            <div>
-              <input
-                type="text"
-                required={!isDepositUsdt}
-                value={depositTxId}
-                onChange={(e) => setDepositTxId(e.target.value)}
-                placeholder={isDepositUsdt ? 'TransactionID / TxHash (Optional for screenshot)' : 'TransactionID / TxHash'}
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:border-[#F59E0B] focus:outline-none"
-              />
-            </div>
+            {isDepositUsdt ? (
+              <>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Your Sender USDT (TRC-20) Wallet Address <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={6}
+                    value={senderUsdtAddress}
+                    onChange={(e) => setSenderUsdtAddress(e.target.value)}
+                    placeholder="T... (TRC-20 address used to send USDT)"
+                    className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:border-[#F59E0B] focus:outline-none"
+                  />
+                </div>
 
-            <div>
-              <input
-                type="text"
-                value={depositNote}
-                onChange={(e) => setDepositNote(e.target.value)}
-                placeholder="Sender Account / Proof Note (Optional)"
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm text-slate-900 focus:border-[#F59E0B] focus:outline-none"
-              />
-            </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Upload Payment Screenshot <span className="text-[#DC2626]">* (Required)</span>
+                  </label>
+                  <label
+                    className={`flex items-center justify-center gap-2 h-11 px-4 rounded-xl border border-dashed cursor-pointer text-xs font-bold transition-colors ${
+                      receiptDataUrl
+                        ? 'border-emerald-400 bg-emerald-50 text-emerald-700'
+                        : 'border-[#F59E0B] bg-[#FFFBEB] hover:bg-amber-50 text-[#D97706]'
+                    }`}
+                  >
+                    {receiptDataUrl ? <Check className="w-4 h-4" /> : <Upload className="w-4 h-4" />}
+                    <span>
+                      {receiptDataUrl
+                        ? 'USDT Screenshot Attached (Click to replace)'
+                        : 'Upload Payment Screenshot *'}
+                    </span>
+                    <input type="file" accept="image/*" onChange={handleReceiptUpload} className="hidden" />
+                  </label>
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <input
+                    type="text"
+                    required
+                    value={depositTxId}
+                    onChange={(e) => setDepositTxId(e.target.value)}
+                    placeholder="TransactionID / TxHash"
+                    className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:border-[#F59E0B] focus:outline-none"
+                  />
+                </div>
 
-            <label className="flex items-center justify-center gap-2 h-11 px-4 rounded-xl border border-dashed border-[#F59E0B] bg-[#FFFBEB] hover:bg-amber-50 cursor-pointer text-xs font-bold text-[#D97706]">
-              <Upload className="w-4 h-4" />
-              <span>{receiptDataUrl ? 'Payment Proof Attached (Click to replace)' : 'Attach Payment Proof Screenshot'}</span>
-              <input type="file" accept="image/*" onChange={handleReceiptUpload} className="hidden" />
-            </label>
+                <div>
+                  <input
+                    type="text"
+                    value={depositNote}
+                    onChange={(e) => setDepositNote(e.target.value)}
+                    placeholder="Sender Account / Proof Note (Optional)"
+                    className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm text-slate-900 focus:border-[#F59E0B] focus:outline-none"
+                  />
+                </div>
+
+                <label className="flex items-center justify-center gap-2 h-11 px-4 rounded-xl border border-dashed border-[#F59E0B] bg-[#FFFBEB] hover:bg-amber-50 cursor-pointer text-xs font-bold text-[#D97706]">
+                  <Upload className="w-4 h-4" />
+                  <span>{receiptDataUrl ? 'Payment Proof Attached (Click to replace)' : 'Attach Payment Proof Screenshot'}</span>
+                  <input type="file" accept="image/*" onChange={handleReceiptUpload} className="hidden" />
+                </label>
+              </>
+            )}
 
             <button
               type="submit"

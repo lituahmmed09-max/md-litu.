@@ -4,9 +4,10 @@ import {
   collection,
   doc,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
-  updateDoc,
+  where,
 } from 'firebase/firestore';
 import {
   Activity,
@@ -29,10 +30,12 @@ import {
   BRAND_LOGO_URL,
   DEFAULT_GLOBAL_CONFIG,
   formatCurrency,
+  formatLocalTime,
   generateNumericUid,
   generateUserInviteCode,
   normalizeUserProfile,
   OWNER_EMAIL,
+  safeToDate,
 } from './lib/constants';
 import {
   buildCountryConfigsFromAndroid,
@@ -41,9 +44,11 @@ import {
   normalizeAppConfig,
   normalizeLeaderboardEntry,
   normalizePaymentMethod,
+  normalizePromotion,
   normalizeWalletDoc,
   normalizeWinningFeedItem,
   normalizeWithdrawalAccount,
+  updateUserDocWithRepair,
 } from './lib/androidSync';
 import { getSecondaryLanguageForCountry, getTranslations } from './lib/i18n';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -60,6 +65,7 @@ import type {
   AppConfigDoc,
   LanguageCode,
   LeaderboardDoc,
+  NotificationDoc,
   PaymentMethodDoc,
   PlatformGlobalConfig,
   PromotionItem,
@@ -84,6 +90,8 @@ function RwinWorkspace() {
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodDoc[]>([]);
   const [gamesConfig, setGamesConfig] = useState<Record<string, Record<string, unknown>>>({});
   const [promotions, setPromotions] = useState<PromotionItem[]>([]);
+  const [notifications, setNotifications] = useState<NotificationDoc[]>([]);
+  const [isAdminDocConfirmed, setIsAdminDocConfirmed] = useState(false);
   const [winningFeedItems, setWinningFeedItems] = useState<WinningFeedDoc[]>([]);
   const [leaderboardItems, setLeaderboardItems] = useState<LeaderboardDoc[]>([]);
 
@@ -111,6 +119,8 @@ function RwinWorkspace() {
         setRawProfile(null);
         setWalletDoc(null);
         setWithdrawalAccounts([]);
+        setNotifications([]);
+        setIsAdminDocConfirmed(false);
         setProfileLoading(false);
         setOwnerMode(false);
       } else {
@@ -120,7 +130,7 @@ function RwinWorkspace() {
     return () => unsub();
   }, []);
 
-  // Core parallel listeners (`users/{uid}`, `wallets/{uid}`, `settings/app_config`, `games`, `users/{uid}/withdrawalAccounts`)
+  // Core parallel listeners (`users/{uid}`, `wallets/{uid}`, `settings/app_config`, `games`, `users/{uid}/withdrawalAccounts`, `adminUsers/{uid}`)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
 
@@ -145,34 +155,35 @@ function RwinWorkspace() {
           }
           setProfileLoading(false);
         } else {
-          // Optimistically unlock UI while creating missing user & wallet docs in parallel
+          // Optimistically unlock UI while creating missing user & wallet docs with exact Android schema
           setRawProfile(normalizeUserProfile(uid, { email, country: 'BD' }, email));
           setProfileLoading(false);
 
-          const isOwner = email === OWNER_EMAIL.toLowerCase();
           const numericUid = generateNumericUid();
           const ownCode = generateUserInviteCode();
-          const nickname = email.split('@')[0].slice(0, 20) || 'Player';
+          const rawName = (email.split('@')[0] || 'Player').replace(/[^a-zA-Z0-9_ ]/g, '').slice(0, 20);
+          const safeDisplayName = rawName.length >= 2 ? rawName : `RWIN${numericUid.slice(-4)}`;
           void Promise.all([
             setDoc(doc(db, 'users', uid), {
               userId: uid,
-              uid,
               rwinId: numericUid,
-              numericUid,
+              displayName: safeDisplayName,
               email,
-              nickname,
-              avatarUrl: AVATAR_PRESETS[0].url,
-              country: 'BD',
-              currency: 'BDT',
-              language: 'EN',
-              role: isOwner ? 'SUPER_ADMIN' : 'user',
-              status: 'active',
-              referralCode: ownCode,
-              inviteCode: ownCode,
+              photoUrl: AVATAR_PRESETS[0].url,
               vipLevel: 0,
+              referralCode: ownCode,
+              status: 'ACTIVE',
+              language: 'EN',
+              country: 'BD',
               checkInStreak: 0,
+              profileCompleted: false,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
+            }),
+            setDoc(doc(db, 'referralCodes', ownCode), {
+              code: ownCode,
+              ownerUid: uid,
+              createdAt: serverTimestamp(),
             }),
             setDoc(doc(db, 'wallets', uid), {
               userId: uid,
@@ -246,6 +257,30 @@ function RwinWorkspace() {
       (err) => console.warn('games snapshot warning:', err)
     );
 
+    const unsubAdminUser = onSnapshot(
+      doc(db, 'adminUsers', uid),
+      (snap) => {
+        if (snap.exists()) {
+          setIsAdminDocConfirmed(true);
+        } else {
+          setIsAdminDocConfirmed(false);
+          if (email === OWNER_EMAIL.toLowerCase()) {
+            void setDoc(doc(db, 'adminUsers', uid), {
+              uid,
+              email,
+              role: 'SUPER_ADMIN',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch((err) => console.warn('adminUsers ensure skipped:', err));
+          }
+        }
+      },
+      (err) => {
+        setIsAdminDocConfirmed(false);
+        console.warn('adminUsers snapshot warning:', err);
+      }
+    );
+
     return () => {
       window.clearTimeout(fastOpenTimer);
       unsubUser();
@@ -253,6 +288,7 @@ function RwinWorkspace() {
       unsubWithdrawalAccounts();
       unsubAppConfig();
       unsubGames();
+      unsubAdminUser();
     };
   }, [authReady, firebaseUser]);
 
@@ -279,21 +315,34 @@ function RwinWorkspace() {
         collection(db, 'promotions'),
         (snap) => {
           const list = snap.docs
-            .map((d) => {
-              const r = d.data() as Record<string, unknown>;
-              return {
-                id: String(r.id || d.id),
-                title: String(r.title || 'Promotion'),
-                subtitle: String(r.subtitle || r.description || ''),
-                country: (r.country === 'BD' || r.country === 'IN' ? r.country : 'ALL') as PromotionItem['country'],
-                active: r.active !== false && r.enabled !== false,
-                createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date().toISOString(),
-              };
-            })
+            .map((d) => normalizePromotion(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
           setPromotions(list);
         },
         (err) => console.warn('promotions snapshot warning:', err)
+      );
+
+      const unsubNotifications = onSnapshot(
+        query(collection(db, 'notifications'), where('userId', '==', firebaseUser.uid)),
+        (snap) => {
+          setNotifications(
+            snap.docs
+              .map((d) => {
+                const r = d.data() as Record<string, unknown>;
+                return {
+                  id: d.id,
+                  userId: String(r.userId || firebaseUser.uid),
+                  title: String(r.title || 'Notification'),
+                  message: String(r.message || ''),
+                  type: String(r.type || 'INFO'),
+                  read: r.read === true,
+                  createdAt: safeToDate(r.createdAt).toISOString(),
+                };
+              })
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          );
+        },
+        (err) => console.warn('notifications snapshot warning:', err)
       );
 
       const unsubWinningFeed = onSnapshot(
@@ -320,7 +369,7 @@ function RwinWorkspace() {
         (err) => console.warn('leaderboard snapshot warning:', err)
       );
 
-      unsubs = [unsubPaymentMethods, unsubPromos, unsubWinningFeed, unsubLeaderboard];
+      unsubs = [unsubPaymentMethods, unsubPromos, unsubNotifications, unsubWinningFeed, unsubLeaderboard];
     }, 50);
 
     return () => {
@@ -353,12 +402,13 @@ function RwinWorkspace() {
     setLanguage(nextLang);
     if (userProfile) {
       try {
-        await updateDoc(doc(db, 'users', userProfile.uid), {
-          language: nextLang,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // ignore if rules restrict optional field
+        await updateUserDocWithRepair(
+          userProfile.uid,
+          { language: nextLang },
+          userProfile.email
+        );
+      } catch (err) {
+        console.warn('Language sync skipped:', err);
       }
     }
   };
@@ -387,7 +437,8 @@ function RwinWorkspace() {
 
   const isOwner =
     userProfile.email.toLowerCase() === OWNER_EMAIL.toLowerCase() ||
-    userProfile.role === 'SUPER_ADMIN';
+    userProfile.role === 'SUPER_ADMIN' ||
+    isAdminDocConfirmed;
 
   if (ownerMode && isOwner) {
     return (
@@ -731,8 +782,8 @@ function RwinWorkspace() {
       {/* Notifications Drawer / Modal */}
       {notificationsOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-5 shadow-xl space-y-4">
-            <div className="flex items-center justify-between">
+          <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-5 shadow-xl space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
                 <span className="w-8 h-8 rounded-xl bg-amber-100 text-[#D97706] flex items-center justify-center">
                   <Bell className="w-4 h-4" />
@@ -748,7 +799,7 @@ function RwinWorkspace() {
               </button>
             </div>
 
-            <div className="space-y-2.5">
+            <div className="space-y-2.5 overflow-y-auto flex-1 pr-0.5">
               <div className="rounded-2xl bg-[#FFFBEB] border border-amber-200 p-3.5 space-y-1">
                 <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-900">
                   <Megaphone className="w-3.5 h-3.5 text-[#D97706]" />
@@ -757,18 +808,42 @@ function RwinWorkspace() {
                 <p className="text-xs text-slate-700 leading-relaxed">{announcementText}</p>
               </div>
               <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3.5 text-xs text-slate-600">
-                <div className="font-bold text-slate-800">Account Status: Active</div>
+                <div className="font-bold text-slate-800">
+                  Account Status: {userProfile.status === 'suspended' ? 'Suspended' : 'Active'}
+                </div>
                 <div className="mt-0.5">
                   UID {userProfile.numericUid} · VIP {userProfile.vipLevel} · Safe Vault{' '}
                   {formatCurrency(userProfile.vaultBalance || 0, userProfile.country)}
                 </div>
               </div>
+
+              {notifications.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <div className="text-[11px] font-extrabold text-slate-500 uppercase px-1">
+                    Account Activity Alerts
+                  </div>
+                  {notifications.slice(0, 15).map((n) => (
+                    <div
+                      key={n.id}
+                      className="rounded-2xl bg-white border border-slate-200/80 p-3 space-y-1 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-extrabold text-slate-900">{n.title}</span>
+                        <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                          {formatLocalTime(n.createdAt, userProfile.country)}
+                        </span>
+                      </div>
+                      <p className="text-slate-600 leading-relaxed">{n.message}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <button
               type="button"
               onClick={() => setNotificationsOpen(false)}
-              className="w-full h-10 rounded-full bg-[#FACC15] text-slate-950 text-xs font-extrabold"
+              className="w-full h-10 rounded-full bg-[#FACC15] text-slate-950 text-xs font-extrabold shrink-0"
             >
               Close
             </button>

@@ -8,7 +8,7 @@ import {
   serverTimestamp,
   where,
 } from 'firebase/firestore';
-import { ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Copy, Lock, Megaphone, Minus, Plus, RefreshCw, Trophy, Wallet, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Copy, Lock, Megaphone, Minus, Plus, RefreshCw, Wallet, X } from 'lucide-react';
 import { WingoChipBall, WingoResultDigit, WingoSmallBall } from './WingoBall';
 import { auth, db } from '../lib/firebase';
 import { formatCurrency, getTimezone, normalizeUserProfile, round2, VIP_THRESHOLDS } from '../lib/constants';
@@ -18,6 +18,7 @@ import {
   normalizeGameResult,
   normalizeRoundOverride,
   normalizeWalletDoc,
+  updateUserDocWithRepair,
 } from '../lib/androidSync';
 import {
   colorResultToDots,
@@ -142,6 +143,8 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   // Result popup state
   const [resultPopup, setResultPopup] = useState<{
     periodId: string;
+    gameLabel: string;
+    selection: string;
     number: number;
     size: string;
     colors: WingoColor[];
@@ -149,15 +152,39 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     payout: number;
     totalStake: number;
   } | null>(null);
+  const [autoCloseResult, setAutoCloseResult] = useState(true);
+  const [resultCountdown, setResultCountdown] = useState(5);
 
   const settlingBetsRef = useRef<Set<string>>(new Set());
   const popupTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!resultPopup) return;
+    setResultCountdown(5);
+    setAutoCloseResult(true);
+  }, [resultPopup]);
+
+  useEffect(() => {
+    if (!resultPopup || !autoCloseResult) return;
+    if (resultCountdown <= 0) {
+      setResultPopup(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setResultCountdown((prev) => prev - 1);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [resultPopup, autoCloseResult, resultCountdown]);
 
   // High-precision 250ms clock tick for synchronized UTC countdown
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 250);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    setTradeFeedback(null);
+  }, [activeInterval]);
 
   const periodInfo = useMemo(() => getWingoPeriodInfo(activeInterval, nowMs), [activeInterval, nowMs]);
   const activeRates = useMemo(
@@ -448,6 +475,8 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             return {
               periodId: bet.periodId,
               interval: bet.interval,
+              gameLabel: getGameSpecByInterval(bet.interval).label,
+              selection: String(bet.selection || '-').toUpperCase(),
               outcome,
               payout: grossPayout,
               stake: bet.stakeAmount,
@@ -459,6 +488,8 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             popupTimerRef.current = window.setTimeout(() => {
               setResultPopup({
                 periodId: settledOutcome.periodId,
+                gameLabel: settledOutcome.gameLabel,
+                selection: settledOutcome.selection,
                 number: settledOutcome.outcome.winningNumber,
                 size: settledOutcome.outcome.sizeResult,
                 colors: settledOutcome.outcome.colors,
@@ -542,6 +573,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
       const potentialGrossPayout = round2(totalBetCost * payoutRate);
       const spec = getGameSpecByInterval(activeInterval);
 
+      let pendingVipUpgrade: number | null = null;
       await runTransaction(db, async (tx) => {
         const walletRef = doc(db, 'wallets', user.uid);
         const userRef = doc(db, 'users', user.uid);
@@ -576,6 +608,9 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             nextVip = Math.max(nextVip, lvl);
           }
         }
+        if (uSnap.exists() && nextVip > currentVip) {
+          pendingVipUpgrade = nextVip;
+        }
 
         if (wSnap.exists()) {
           tx.update(walletRef, {
@@ -599,13 +634,6 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             totalBetVolume: volumeAfter,
             withdrawTurnoverRequired: turnoverAfter,
             createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        if (uSnap.exists() && nextVip > currentVip) {
-          tx.update(userRef, {
-            vipLevel: nextVip,
             updatedAt: serverTimestamp(),
           });
         }
@@ -645,6 +673,12 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
           createdAt: serverTimestamp(),
         });
       });
+
+      if (pendingVipUpgrade !== null) {
+        void updateUserDocWithRepair(user.uid, { vipLevel: pendingVipUpgrade }, user.email).catch((e) =>
+          console.warn('VIP level update skipped:', e)
+        );
+      }
 
       setMultiplierInput('1');
       setSlipOpen(false);
@@ -1922,66 +1956,253 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         </div>
       )}
 
-      {/* Win / Loss Result Popup */}
-      {resultPopup && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="max-w-sm w-full bg-white rounded-3xl border border-slate-200 p-6 text-center shadow-xl">
-            <div
-              className={`w-14 h-14 mx-auto rounded-2xl flex items-center justify-center mb-3 ${
-                resultPopup.outcome === 'won' ? 'bg-emerald-100 text-[#16A34A]' : 'bg-slate-100 text-slate-500'
-              }`}
-            >
-              <Trophy className="w-7 h-7" />
-            </div>
-            <h3 className="text-xl font-extrabold text-slate-900">
-              {resultPopup.outcome === 'won' ? 'Congratulations!' : 'Round Settled'}
-            </h3>
-            <p className="text-xs text-slate-500 font-mono mt-1">Period {resultPopup.periodId}</p>
+      {/* Win / Loss Result Popup (1:1 Android Winged Ticket Card) */}
+      {resultPopup && (() => {
+        const isWin = resultPopup.outcome === 'won';
+        const colorText = resultPopup.colors
+          .map((c) => (c === 'RED' ? 'Red' : c === 'GREEN' ? 'Green' : 'Violet'))
+          .join('+');
+        const colorBadgeBg =
+          resultPopup.colors.includes('RED') && resultPopup.colors.includes('VIOLET')
+            ? 'linear-gradient(90deg, #EF4444 0%, #9333EA 100%)'
+            : resultPopup.colors.includes('GREEN') && resultPopup.colors.includes('VIOLET')
+              ? 'linear-gradient(90deg, #16A34A 0%, #9333EA 100%)'
+              : resultPopup.colors.includes('GREEN')
+                ? '#16A34A'
+                : resultPopup.colors.includes('VIOLET')
+                  ? '#9333EA'
+                  : '#EF4444';
 
-            <div className="mt-4 flex items-center justify-center gap-3">
-              <span
-                className={`w-10 h-10 rounded-full font-extrabold text-lg font-mono flex items-center justify-center ${numberBallClass(
-                  resultPopup.number
-                )}`}
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="max-w-[330px] w-full flex flex-col items-center">
+              <div
+                className="relative w-full rounded-[26px] pt-11 pb-4 px-5 shadow-2xl"
+                style={{
+                  background: isWin
+                    ? 'linear-gradient(180deg, #FDE047 0%, #FACC15 55%, #EAB308 100%)'
+                    : 'linear-gradient(180deg, #8FA2BE 0%, #5D7394 100%)',
+                }}
               >
-                {resultPopup.number}
-              </span>
-              <span className="text-sm font-bold text-slate-800">{resultPopup.size}</span>
-              <div className="flex gap-1">
-                {resultPopup.colors.map((c) => (
-                  <span key={c} className={`w-3.5 h-3.5 rounded-full ${renderColorDot(c)}`} />
-                ))}
+                {/* Top Winged Medallion Crest */}
+                <div className="absolute -top-9 left-1/2 -translate-x-1/2 flex flex-col items-center pointer-events-none">
+                  <svg
+                    width="180"
+                    height="68"
+                    viewBox="0 0 180 68"
+                    fill="none"
+                    xmlns="http://www.w3.org/2000/svg"
+                    aria-hidden="true"
+                  >
+                    {/* Platform pill behind badge */}
+                    <rect
+                      x="38"
+                      y="52"
+                      width="104"
+                      height="8"
+                      rx="4"
+                      fill={isWin ? '#D97706' : '#334155'}
+                      fillOpacity="0.55"
+                    />
+                    {/* Left Wing */}
+                    <path
+                      d="M58 31C41 25 22 25 14 31C23 33 38 35 55 37Z"
+                      fill={isWin ? '#FEF9C3' : '#E2E8F0'}
+                    />
+                    <path
+                      d="M60 39C45 36 28 37 20 42C29 44 43 44 58 45Z"
+                      fill={isWin ? '#FEF08A' : '#CBD5E1'}
+                    />
+                    <path
+                      d="M63 47C51 46 37 47 30 51C39 52 50 51 62 51Z"
+                      fill={isWin ? '#FDE047' : '#94A3B8'}
+                    />
+                    {/* Right Wing */}
+                    <path
+                      d="M122 31C139 25 158 25 166 31C157 33 142 35 125 37Z"
+                      fill={isWin ? '#FEF9C3' : '#E2E8F0'}
+                    />
+                    <path
+                      d="M120 39C135 36 152 37 160 42C151 44 137 44 122 45Z"
+                      fill={isWin ? '#FEF08A' : '#CBD5E1'}
+                    />
+                    <path
+                      d="M117 47C129 46 143 47 150 51C141 52 130 51 118 51Z"
+                      fill={isWin ? '#FDE047' : '#94A3B8'}
+                    />
+                    {/* Center Medallion Circle */}
+                    <circle
+                      cx="90"
+                      cy="34"
+                      r="25"
+                      fill={isWin ? '#F59E0B' : '#CBD5E1'}
+                    />
+                    <circle cx="90" cy="34" r="20.5" fill="#FFFFFF" />
+                    {isWin ? (
+                      <g transform="translate(77, 21)">
+                        <path
+                          d="M18.5 3.5C14.2 3.8 10.3 5.7 7.6 8.9L4.2 9.4L2.5 12.1L6.2 13.8L9.2 16.8L10.9 20.5L13.6 18.8L14.1 15.4C17.3 12.7 19.2 8.8 19.5 4.5C19.5 3.9 19.1 3.5 18.5 3.5Z"
+                          fill="#F59E0B"
+                        />
+                        <circle cx="13.5" cy="9.5" r="2" fill="#FFFFFF" />
+                        <path
+                          d="M4.5 16.5C3.5 17.5 3 19.2 3 20C3.8 20 5.5 19.5 6.5 18.5"
+                          stroke="#EA580C"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                        />
+                      </g>
+                    ) : (
+                      <g>
+                        <circle
+                          cx="90"
+                          cy="34"
+                          r="11.5"
+                          stroke="#475569"
+                          strokeWidth="2"
+                          fill="#F8FAFC"
+                        />
+                        <circle cx="86" cy="31.5" r="1.4" fill="#475569" />
+                        <circle cx="94" cy="31.5" r="1.4" fill="#475569" />
+                        <path
+                          d="M85.5 39C86.7 37 88.2 36.2 90 36.2C91.8 36.2 93.3 37 94.5 39"
+                          stroke="#475569"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                        />
+                      </g>
+                    )}
+                  </svg>
+                </div>
+
+                {/* Headline */}
+                <h3
+                  className={`text-center text-[22px] font-extrabold tracking-tight ${
+                    isWin ? 'text-slate-900' : 'text-white'
+                  }`}
+                >
+                  {isWin ? 'Congratulations' : 'Sorry'}
+                </h3>
+
+                {/* Lottery results row */}
+                <div className="mt-3 flex items-center justify-center gap-1.5 flex-wrap">
+                  <span
+                    className={`text-[11px] font-semibold mr-0.5 ${
+                      isWin ? 'text-slate-800' : 'text-white/95'
+                    }`}
+                  >
+                    Lottery results
+                  </span>
+                  <span
+                    className="px-2 py-0.5 rounded-md text-[11px] font-bold text-white shadow-2xs"
+                    style={{ background: colorBadgeBg }}
+                  >
+                    {colorText}
+                  </span>
+                  <span
+                    className={`w-6 h-6 rounded-full text-xs font-extrabold font-mono flex items-center justify-center border border-white/80 shadow-2xs ${numberBallClass(
+                      resultPopup.number
+                    )}`}
+                  >
+                    {resultPopup.number}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-bold text-white shadow-2xs ${
+                      resultPopup.size === 'BIG' ? 'bg-[#FB923C]' : 'bg-[#22C55E]'
+                    }`}
+                  >
+                    {resultPopup.size === 'BIG' ? 'Big' : 'Small'}
+                  </span>
+                </div>
+
+                {/* Ticket Dispenser Slot */}
+                <div
+                  className="mt-4 mx-2 h-2.5 rounded-full"
+                  style={{
+                    backgroundColor: isWin ? 'rgba(146, 64, 14, 0.55)' : 'rgba(30, 41, 59, 0.55)',
+                  }}
+                />
+
+                {/* White Ticket Card with Side Notches */}
+                <div className="relative -mt-1 bg-white rounded-2xl px-4 py-4 text-center shadow-md">
+                  <span
+                    className="absolute -left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full"
+                    style={{ backgroundColor: isWin ? '#F2BE13' : '#6D81A0' }}
+                  />
+                  <span
+                    className="absolute -right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full"
+                    style={{ backgroundColor: isWin ? '#F2BE13' : '#6D81A0' }}
+                  />
+
+                  <div
+                    className={`text-sm font-bold ${
+                      isWin ? 'text-[#D97706]' : 'text-slate-600'
+                    }`}
+                  >
+                    {isWin ? 'Bonus' : 'Lose'}
+                  </div>
+
+                  <div
+                    className={`mt-1 text-[28px] leading-tight font-black font-mono tabular-nums ${
+                      isWin ? 'text-[#EA580C]' : 'text-[#EF4444]'
+                    }`}
+                  >
+                    {isWin
+                      ? formatCurrency2(resultPopup.payout, user.country)
+                      : `-${formatCurrency2(resultPopup.totalStake, user.country)}`}
+                  </div>
+
+                  <div className="mt-2.5 text-[11px] text-slate-500">
+                    Period: {resultPopup.gameLabel}
+                  </div>
+                  <div className="text-xs font-mono font-semibold text-slate-700 tabular-nums mt-0.5">
+                    {resultPopup.periodId}
+                  </div>
+                  <div className="mt-1.5 text-[11px] font-medium text-slate-500 font-mono">
+                    Pick: {resultPopup.selection} • Stake: {formatCurrency2(resultPopup.totalStake, user.country)}
+                  </div>
+                </div>
+
+                {/* Bottom Auto Close Countdown Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setAutoCloseResult((v) => !v)}
+                  className={`mt-3.5 flex items-center gap-2 text-xs font-semibold ${
+                    isWin ? 'text-slate-900' : 'text-white'
+                  }`}
+                >
+                  <span
+                    className={`w-4 h-4 rounded-full flex items-center justify-center ${
+                      autoCloseResult
+                        ? isWin
+                          ? 'bg-slate-900 text-[#FACC15]'
+                          : 'bg-white text-[#5D7394]'
+                        : isWin
+                          ? 'border border-slate-900 text-transparent'
+                          : 'border border-white text-transparent'
+                    }`}
+                  >
+                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                  </span>
+                  <span className="tabular-nums">
+                    {autoCloseResult ? `${resultCountdown} seconds auto close` : 'Auto close paused'}
+                  </span>
+                </button>
               </div>
-            </div>
 
-            <div className="mt-5 rounded-2xl bg-slate-50 border border-slate-100 p-4">
-              {resultPopup.outcome === 'won' ? (
-                <>
-                  <div className="text-xs text-slate-500">Winnings Credited</div>
-                  <div className="text-2xl font-extrabold font-mono text-[#16A34A] mt-0.5">
-                    +{formatCurrency(resultPopup.payout, user.country)}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="text-xs text-slate-500">Better luck next period</div>
-                  <div className="text-lg font-bold font-mono text-slate-700 mt-0.5">
-                    Stake {formatCurrency(resultPopup.totalStake, user.country)}
-                  </div>
-                </>
-              )}
+              {/* Floating Circular X Dismiss Button Below Card */}
+              <button
+                type="button"
+                onClick={() => setResultPopup(null)}
+                className="mt-4 w-10 h-10 rounded-full border-2 border-white bg-slate-950/35 hover:bg-slate-950/55 text-white flex items-center justify-center transition-transform active:scale-95"
+                aria-label="Close result popup"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setResultPopup(null)}
-              className="mt-5 w-full h-11 rounded-xl bg-slate-900 text-white text-sm font-bold hover:bg-slate-800 transition-colors"
-            >
-              Continue Trading
-            </button>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* How To Play Modal */}
       {howToPlayOpen && (

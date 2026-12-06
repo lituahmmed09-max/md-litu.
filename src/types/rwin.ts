@@ -201,9 +201,11 @@ export interface UserProfile {
   role: UserRole;
   status: UserStatus;
   inviteCode: string;
+  referredBy?: string;
   referredByUid?: string;
   referredByCode?: string;
   referralChain?: string[];
+  profileCompleted?: boolean;
   balance: number;
   lockedBalance?: number;
   vaultBalance: number;
@@ -225,6 +227,16 @@ export interface UserProfile {
   updatedAt: string;
 }
 
+export interface NotificationDoc {
+  id: string;
+  userId: string;
+  title: string;
+  message: string;
+  type: string;
+  read: boolean;
+  createdAt: string;
+}
+
 export interface InviteCodeRecord {
   code: string;
   ownerUid: string;
@@ -236,12 +248,16 @@ export interface InviteCodeRecord {
 
 export interface ReferralRecord {
   id: string;
+  referrerId?: string;
   referrerUid: string;
+  referredUserId?: string;
   referredUid: string;
   referredNumericUid: string;
+  referredDisplayName?: string;
   referredNickname: string;
   country: CountryCode;
   vipLevel: number;
+  tier?: number;
   totalCommission: number;
   createdAt: string;
 }
@@ -383,11 +399,14 @@ export interface DepositOrder {
   channel?: string;
   amount: number;
   usdAmount?: number;
+  exchangeRate?: number;
   txId: string;
+  receiptSummary?: string;
   receiptDataUrl?: string;
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   creditedAmount?: number;
   adminNote?: string;
+  processedBy?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -404,10 +423,12 @@ export interface WithdrawalOrder {
   method: PaymentMethod;
   amount: number;
   usdAmount?: number;
+  exchangeRate?: number;
   accountNumber: string;
   accountMeta?: string;
   status: 'PENDING' | 'PAID' | 'REJECTED';
   adminNote?: string;
+  processedBy?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -420,7 +441,7 @@ export interface WalletTransaction {
   country: CountryCode;
   currency: CurrencyCode;
   type: string;
-  direction: 'CREDIT' | 'DEBIT';
+  direction: 'CREDIT' | 'DEBIT' | 'INFO';
   amount: number;
   balanceBefore: number;
   balanceAfter: number;
@@ -433,6 +454,7 @@ export interface WalletTransaction {
 
 export interface PromoCode {
   code: string;
+  rewardAmount?: number;
   amountBD: number;
   amountIN: number;
   country: 'ALL' | 'BD' | 'IN';
@@ -440,15 +462,22 @@ export interface PromoCode {
   usedCount: number;
   active: boolean;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface PromotionItem {
   id: string;
   title: string;
   subtitle: string;
+  category?: string;
+  rewardAmount?: number;
+  minBetRequired?: number;
+  details?: string;
   country: 'ALL' | 'BD' | 'IN';
   active: boolean;
+  enabled?: boolean;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface WinningShowcaseItem {
@@ -477,6 +506,7 @@ export interface SupportRequest {
   screenshotDataUrl?: string;
   status: 'PENDING' | 'RESOLVED' | 'REJECTED';
   adminReply?: string;
+  processedBy?: string;
   createdAt: string;
   updatedAt: string;
 }

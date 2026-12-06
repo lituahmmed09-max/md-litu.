@@ -1,7 +1,19 @@
-import { serverTimestamp, type FieldValue } from 'firebase/firestore';
 import {
+  deleteField,
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  type FieldValue,
+} from 'firebase/firestore';
+import { db } from './firebase';
+import {
+  AVATAR_PRESETS,
   DEFAULT_BD_CONFIG,
   DEFAULT_IN_CONFIG,
+  generateUserInviteCode,
   round2,
   safeToDate,
 } from './constants';
@@ -30,6 +42,7 @@ import type {
   PaymentMethodDoc,
   PlatformCountryConfig,
   PromoCode,
+  PromotionItem,
   RoundOverrideDoc,
   SupportRequest,
   UserProfile,
@@ -677,27 +690,33 @@ export function normalizeDeposit(
   const status: DepositOrder['status'] =
     statusUpper === 'APPROVED' ? 'APPROVED' : statusUpper === 'REJECTED' ? 'REJECTED' : 'PENDING';
   const amount = round2(numOr(raw?.amount, 0));
+  const rawReceipt = raw?.receiptImageBase64 || raw?.receiptDataUrl || raw?.screenshotUrl;
+  const rawApproved = raw?.approvedAmount ?? raw?.creditedAmount;
+  const rawAdminRemarks = raw?.adminRemarks ?? raw?.adminNote;
 
   return {
     id: String(raw?.id || docId),
-    orderNo: String(raw?.orderNo || docId.slice(-10).toUpperCase()),
+    orderNo: String(raw?.orderNumber || raw?.orderNo || docId.slice(-10).toUpperCase()),
     userId,
     uid: userId,
     numericUid: String(raw?.numericUid || matched?.numericUid || '-'),
-    nickname: String(raw?.nickname || matched?.nickname || 'Player'),
+    nickname: String(raw?.userDisplayName || raw?.nickname || matched?.nickname || 'Player'),
     country,
     currency,
     method: androidMethodToLocal(androidMethod),
     ...(raw?.channel ? { channel: String(raw.channel) } : {}),
     amount,
     ...(raw?.usdAmount !== undefined ? { usdAmount: round2(numOr(raw.usdAmount, 0)) } : {}),
-    txId: String(raw?.trxId || raw?.txId || raw?.transactionId || raw?.reference || '-'),
-    ...(raw?.receiptDataUrl || raw?.screenshotUrl
-      ? { receiptDataUrl: String(raw.receiptDataUrl || raw.screenshotUrl) }
-      : {}),
+    ...(raw?.exchangeRate !== undefined ? { exchangeRate: round2(numOr(raw.exchangeRate, 0)) } : {}),
+    txId: String(
+      raw?.externalTxId || raw?.trxId || raw?.txId || raw?.transactionId || raw?.reference || '-'
+    ),
+    ...(raw?.receiptSummary ? { receiptSummary: String(raw.receiptSummary) } : {}),
+    ...(rawReceipt ? { receiptDataUrl: String(rawReceipt) } : {}),
     status,
-    ...(raw?.creditedAmount !== undefined ? { creditedAmount: round2(numOr(raw.creditedAmount, amount)) } : {}),
-    ...(raw?.adminNote ? { adminNote: String(raw.adminNote) } : {}),
+    ...(rawApproved !== undefined ? { creditedAmount: round2(numOr(rawApproved, amount)) } : {}),
+    ...(rawAdminRemarks ? { adminNote: String(rawAdminRemarks) } : {}),
+    ...(raw?.processedBy ? { processedBy: String(raw.processedBy) } : {}),
     createdAt: safeToDate(raw?.createdAt).toISOString(),
     updatedAt: safeToDate(raw?.updatedAt ?? raw?.createdAt).toISOString(),
   };
@@ -720,23 +739,27 @@ export function normalizeWithdrawal(
       : statusUpper === 'REJECTED'
         ? 'REJECTED'
         : 'PENDING';
+  const rawAdminRemarks = raw?.adminRemarks ?? raw?.adminNote;
+  const rawLabel = raw?.accountLabel ?? raw?.accountMeta;
 
   return {
     id: String(raw?.id || docId),
-    orderNo: String(raw?.orderNo || docId.slice(-10).toUpperCase()),
+    orderNo: String(raw?.orderNumber || raw?.orderNo || docId.slice(-10).toUpperCase()),
     userId,
     uid: userId,
     numericUid: String(raw?.numericUid || matched?.numericUid || '-'),
-    nickname: String(raw?.nickname || matched?.nickname || 'Player'),
+    nickname: String(raw?.userDisplayName || raw?.nickname || matched?.nickname || 'Player'),
     country,
     currency,
     method: androidMethodToLocal(androidMethod),
     amount: round2(numOr(raw?.amount, 0)),
     ...(raw?.usdAmount !== undefined ? { usdAmount: round2(numOr(raw.usdAmount, 0)) } : {}),
+    ...(raw?.exchangeRate !== undefined ? { exchangeRate: round2(numOr(raw.exchangeRate, 0)) } : {}),
     accountNumber: String(raw?.accountNumber || raw?.walletAddress || '-'),
-    ...(raw?.accountMeta ? { accountMeta: String(raw.accountMeta) } : {}),
+    ...(rawLabel ? { accountMeta: String(rawLabel) } : {}),
     status,
-    ...(raw?.adminNote ? { adminNote: String(raw.adminNote) } : {}),
+    ...(rawAdminRemarks ? { adminNote: String(rawAdminRemarks) } : {}),
+    ...(raw?.processedBy ? { processedBy: String(raw.processedBy) } : {}),
     createdAt: safeToDate(raw?.createdAt).toISOString(),
     updatedAt: safeToDate(raw?.updatedAt ?? raw?.createdAt).toISOString(),
   };
@@ -753,17 +776,35 @@ export function normalizeTransaction(
   const type = String(raw?.type || 'OTHER').toUpperCase();
   const rawAmt = numOr(raw?.amount, 0);
   const dirUpper = String(raw?.direction || '').toUpperCase();
-  const isDebit =
-    dirUpper === 'DEBIT' ||
+
+  let direction: WalletTransaction['direction'];
+  if (dirUpper === 'DEBIT') {
+    direction = 'DEBIT';
+  } else if (dirUpper === 'INFO') {
+    direction = 'INFO';
+  } else if (dirUpper === 'CREDIT') {
+    direction = 'CREDIT';
+  } else if (type === 'VAULT_IN' || type === 'VAULT_OUT') {
+    direction = 'INFO';
+  } else if (
     rawAmt < 0 ||
     type === 'WITHDRAWAL' ||
     type === 'WITHDRAW' ||
     type === 'BET_STAKE' ||
     type === 'BET' ||
-    type === 'ADMIN_DEBIT' ||
-    type === 'VAULT_IN';
+    type === 'ADMIN_DEBIT'
+  ) {
+    direction = 'DEBIT';
+  } else {
+    direction = 'CREDIT';
+  }
 
-  const signedAmount = isDebit ? -Math.abs(rawAmt) : Math.abs(rawAmt);
+  const signedAmount =
+    direction === 'DEBIT'
+      ? -Math.abs(rawAmt)
+      : direction === 'INFO'
+        ? round2(rawAmt)
+        : Math.abs(rawAmt);
   const note = String(raw?.note || raw?.title || type.replace(/_/g, ' '));
 
   return {
@@ -774,7 +815,7 @@ export function normalizeTransaction(
     country,
     currency,
     type,
-    direction: isDebit ? 'DEBIT' : 'CREDIT',
+    direction,
     amount: round2(signedAmount),
     balanceBefore: round2(numOr(raw?.balanceBefore, 0)),
     balanceAfter: round2(numOr(raw?.balanceAfter, 0)),
@@ -801,13 +842,14 @@ export function normalizeServiceRequest(
       : statusUpper === 'REJECTED'
         ? 'REJECTED'
         : 'PENDING';
+  const reply = raw?.adminRemarks ?? raw?.adminReply;
 
   return {
     id: String(raw?.id || docId),
     userId,
     uid: userId,
     numericUid: String(raw?.numericUid || matched?.numericUid || '-'),
-    nickname: String(raw?.nickname || matched?.nickname || 'Player'),
+    nickname: String(raw?.userDisplayName || raw?.nickname || matched?.nickname || 'Player'),
     country,
     category: String(raw?.category || 'general'),
     subject: String(raw?.subject || 'Support Request'),
@@ -815,7 +857,8 @@ export function normalizeServiceRequest(
     ...(raw?.orderNo ? { orderNo: String(raw.orderNo) } : {}),
     ...(raw?.screenshotDataUrl ? { screenshotDataUrl: String(raw.screenshotDataUrl) } : {}),
     status,
-    ...(raw?.adminReply ? { adminReply: String(raw.adminReply) } : {}),
+    ...(reply ? { adminReply: String(reply) } : {}),
+    ...(raw?.processedBy ? { processedBy: String(raw.processedBy) } : {}),
     createdAt: safeToDate(raw?.createdAt).toISOString(),
     updatedAt: safeToDate(raw?.updatedAt ?? raw?.createdAt).toISOString(),
   };
@@ -844,10 +887,14 @@ export function normalizeGiftCode(docId: string, raw: Record<string, unknown>): 
   const code = String(raw?.code || docId).toUpperCase();
   const countryRaw = String(raw?.country || 'ALL').toUpperCase();
   const country: 'ALL' | 'BD' | 'IN' = countryRaw === 'BD' ? 'BD' : countryRaw === 'IN' ? 'IN' : 'ALL';
-  const amountBD = numOr(raw?.amountBD ?? raw?.rewardAmount ?? raw?.amount, 0);
-  const amountIN = numOr(raw?.amountIN ?? raw?.rewardAmountIn ?? raw?.rewardAmount ?? raw?.amount, amountBD);
+  const rewardAmount = round2(numOr(raw?.rewardAmount ?? raw?.amount ?? raw?.amountBD, 0));
+  const amountBD = round2(numOr(raw?.amountBD ?? raw?.rewardAmount ?? raw?.amount, rewardAmount));
+  const amountIN = round2(
+    numOr(raw?.amountIN ?? raw?.rewardAmountIn ?? raw?.rewardAmount ?? raw?.amount, rewardAmount)
+  );
   return {
     code,
+    rewardAmount,
     amountBD,
     amountIN,
     country,
@@ -855,6 +902,27 @@ export function normalizeGiftCode(docId: string, raw: Record<string, unknown>): 
     usedCount: Math.max(0, Math.trunc(numOr(raw?.usedCount, 0))),
     active: raw?.active !== false && raw?.enabled !== false,
     createdAt: safeToDate(raw?.createdAt).toISOString(),
+    ...(raw?.updatedAt ? { updatedAt: safeToDate(raw.updatedAt).toISOString() } : {}),
+  };
+}
+
+export function normalizePromotion(docId: string, raw: Record<string, unknown>): PromotionItem {
+  const countryRaw = String(raw?.country || 'ALL').toUpperCase();
+  const country: 'ALL' | 'BD' | 'IN' = countryRaw === 'BD' ? 'BD' : countryRaw === 'IN' ? 'IN' : 'ALL';
+  const enabled = raw?.enabled !== false && raw?.active !== false;
+  return {
+    id: String(raw?.id || docId),
+    title: String(raw?.title || 'Promotion'),
+    subtitle: String(raw?.subtitle || raw?.description || ''),
+    ...(raw?.category ? { category: String(raw.category) } : {}),
+    ...(raw?.rewardAmount !== undefined ? { rewardAmount: round2(numOr(raw.rewardAmount, 0)) } : {}),
+    ...(raw?.minBetRequired !== undefined ? { minBetRequired: round2(numOr(raw.minBetRequired, 0)) } : {}),
+    ...(raw?.details ? { details: String(raw.details) } : {}),
+    country,
+    active: enabled,
+    enabled,
+    createdAt: safeToDate(raw?.createdAt).toISOString(),
+    ...(raw?.updatedAt ? { updatedAt: safeToDate(raw.updatedAt).toISOString() } : {}),
   };
 }
 
@@ -1014,4 +1082,233 @@ export function buildLeaderboardPayload(input: {
     fullBalance,
     updatedAt: serverTimestamp(),
   };
+}
+
+export const ANDROID_USER_ALLOWED_KEYS = new Set<string>([
+  'userId',
+  'rwinId',
+  'displayName',
+  'email',
+  'phone',
+  'photoUrl',
+  'vipLevel',
+  'referralCode',
+  'referredBy',
+  'status',
+  'language',
+  'country',
+  'lastCheckInDate',
+  'checkInStreak',
+  'profileCompleted',
+  'deviceId',
+  'deviceModel',
+  'lockedWalletFullName',
+  'walletNameChangeAllowed',
+  'loginPasswordHash',
+  'createdAt',
+  'updatedAt',
+]);
+
+export function generateOrderNumber(prefix = 'RC'): string {
+  const now = new Date();
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(now.getUTCDate()).padStart(2, '0');
+  const hh = String(now.getUTCHours()).padStart(2, '0');
+  const mm = String(now.getUTCMinutes()).padStart(2, '0');
+  const ss = String(now.getUTCSeconds()).padStart(2, '0');
+  const rand8 = String(Math.floor(10000000 + Math.random() * 90000000));
+  return `${prefix}${y}${m}${d}${hh}${mm}${ss}${rand8}`;
+}
+
+export function sanitizeTxId(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .slice(0, 80);
+}
+
+export async function hashLoginPassword(uid: string, password: string): Promise<string> {
+  const input = `RWIN_PWD_V1|${uid}|${password}`;
+  const data = new TextEncoder().encode(input);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function compressImageToDataUrl(file: File, maxChars = 320000): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image file.'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Invalid image file.'));
+    image.src = dataUrl;
+  });
+
+  const maxDims = [900, 720, 560, 420];
+  const qualities = [0.72, 0.56, 0.42, 0.3];
+
+  for (const maxDim of maxDims) {
+    let { width, height } = img;
+    if (width > maxDim || height > maxDim) {
+      const ratio = Math.min(maxDim / width, maxDim / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+    ctx.drawImage(img, 0, 0, width, height);
+
+    for (const q of qualities) {
+      const out = canvas.toDataURL('image/jpeg', q);
+      if (out.length <= maxChars) {
+        return out;
+      }
+    }
+  }
+
+  throw new Error('Screenshot is too large after compression. Please select a smaller image.');
+}
+
+function deriveNumericRwinId(uid: string, rawVal: unknown): string {
+  const candidate = String(rawVal || '').trim();
+  if (/^[0-9]{6,12}$/.test(candidate)) return candidate;
+  let h = 0;
+  for (let i = 0; i < uid.length; i++) {
+    h = (h * 31 + uid.charCodeAt(i)) >>> 0;
+  }
+  return String(1000000 + (h % 8999999));
+}
+
+function isFirestoreTimestampLike(val: unknown): boolean {
+  return (
+    val instanceof Timestamp ||
+    (typeof val === 'object' &&
+      val !== null &&
+      'toDate' in val &&
+      typeof (val as { toDate: () => Date }).toDate === 'function')
+  );
+}
+
+export function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code || '').toLowerCase();
+  const msg = String((err as { message?: unknown }).message || '').toLowerCase();
+  return code === 'permission-denied' || msg.includes('missing or insufficient permissions');
+}
+
+export async function updateUserDocWithRepair(
+  uid: string,
+  fields: Record<string, unknown>,
+  fallbackEmail = ''
+): Promise<void> {
+  const userRef = doc(db, 'users', uid);
+  const cleanFields: Record<string, unknown> = {};
+  Object.entries(fields).forEach(([k, v]) => {
+    if (ANDROID_USER_ALLOWED_KEYS.has(k) && v !== undefined && v !== null) {
+      cleanFields[k] = v;
+    }
+  });
+
+  try {
+    await updateDoc(userRef, {
+      ...cleanFields,
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  } catch (err) {
+    if (!isPermissionDeniedError(err)) {
+      throw err;
+    }
+  }
+
+  const snap = await getDoc(userRef);
+  if (!snap.exists()) {
+    const email = (fallbackEmail || '').toLowerCase() || `${uid.slice(0, 8)}@rwin.local`;
+    const rwinId = deriveNumericRwinId(uid, '');
+    const defaultName = (email.split('@')[0] || 'Player').slice(0, 20);
+    const displayName = defaultName.length >= 2 ? defaultName : `RWIN${rwinId.slice(-4)}`;
+    await setDoc(userRef, {
+      userId: uid,
+      rwinId,
+      displayName,
+      email,
+      photoUrl: AVATAR_PRESETS[0].url,
+      vipLevel: 0,
+      referralCode: generateUserInviteCode(),
+      status: 'ACTIVE',
+      language: 'EN',
+      country: 'BD',
+      checkInStreak: 0,
+      profileCompleted: false,
+      createdAt: serverTimestamp(),
+      ...cleanFields,
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  const raw = snap.data() as Record<string, unknown>;
+  const repairPatch: Record<string, unknown> = {};
+
+  // Delete any forbidden legacy keys or null values
+  Object.keys(raw).forEach((k) => {
+    if (!ANDROID_USER_ALLOWED_KEYS.has(k) || raw[k] === null || raw[k] === undefined) {
+      repairPatch[k] = deleteField();
+    }
+  });
+
+  const email =
+    String(raw.email || fallbackEmail || '').trim().toLowerCase() || `${uid.slice(0, 8)}@rwin.local`;
+  const rwinId = deriveNumericRwinId(uid, raw.rwinId ?? raw.numericUid);
+  const rawName = String(raw.displayName || raw.nickname || email.split('@')[0] || 'Player').trim();
+  const safeDisplayName = (rawName.length >= 2 ? rawName : `RWIN${rwinId.slice(-4)}`).slice(0, 40);
+  const safeRefCode = String(raw.referralCode || raw.inviteCode || `RW${rwinId.slice(-6)}`)
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '');
+  const safeStatus = String(raw.status || '').toUpperCase() === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+  const safeLang =
+    raw.language === 'BN' || raw.language === 'HI' || raw.language === 'EN' ? raw.language : 'EN';
+  const safeCountry = raw.country === 'IN' ? 'IN' : 'BD';
+  const safeVip = intRange(raw.vipLevel, 0, 0, 10);
+  const safeStreak = Math.max(0, Math.trunc(numOr(raw.checkInStreak ?? raw.dailyCheckInStreak, 0)));
+
+  repairPatch.userId = uid;
+  repairPatch.rwinId = rwinId;
+  repairPatch.displayName = safeDisplayName;
+  repairPatch.email = email;
+  repairPatch.vipLevel = safeVip;
+  repairPatch.referralCode = safeRefCode.length >= 4 ? safeRefCode : generateUserInviteCode();
+  repairPatch.status = safeStatus;
+  repairPatch.language = safeLang;
+  repairPatch.country = safeCountry;
+  repairPatch.checkInStreak = safeStreak;
+  if (typeof raw.photoUrl !== 'string' || !raw.photoUrl.trim()) {
+    repairPatch.photoUrl =
+      typeof raw.avatarUrl === 'string' && raw.avatarUrl.trim()
+        ? raw.avatarUrl.trim()
+        : AVATAR_PRESETS[0].url;
+  }
+  if (!isFirestoreTimestampLike(raw.createdAt)) {
+    repairPatch.createdAt = raw.createdAt
+      ? Timestamp.fromDate(safeToDate(raw.createdAt))
+      : serverTimestamp();
+  }
+
+  await updateDoc(userRef, {
+    ...repairPatch,
+    ...cleanFields,
+    updatedAt: serverTimestamp(),
+  });
 }

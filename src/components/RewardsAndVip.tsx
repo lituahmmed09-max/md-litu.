@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { collection, doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import {
   ArrowLeft,
@@ -15,7 +15,12 @@ import {
 } from 'lucide-react';
 import { db } from '../lib/firebase';
 import { formatCurrency, getLocalDateString, round2, VIP_THRESHOLDS, VIP_TIERS } from '../lib/constants';
-import { normalizeAppConfig, normalizeGiftCode, normalizeWalletDoc } from '../lib/androidSync';
+import {
+  isPermissionDeniedError,
+  normalizeAppConfig,
+  normalizeWalletDoc,
+  updateUserDocWithRepair,
+} from '../lib/androidSync';
 import { getTranslations } from '../lib/i18n';
 import type { LanguageCode, PlatformCountryConfig, UserProfile } from '../types/rwin';
 
@@ -31,6 +36,7 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
   user,
   countryConfig,
   language,
+  focusPanel,
   onBack,
 }) => {
   const t = getTranslations(language);
@@ -41,6 +47,10 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
   const [giftBusy, setGiftBusy] = useState(false);
   const [vaultBusy, setVaultBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    setFeedback(null);
+  }, [focusPanel]);
 
   const todayStr = getLocalDateString(user.country);
   const alreadyClaimedToday = user.dailyCheckInLastDate === todayStr;
@@ -69,7 +79,8 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
     if (alreadyClaimedToday) return;
     setDailyBusy(true);
     setFeedback(null);
-    try {
+
+    const runDailyTx = async () => {
       let credited = 0;
       let claimedDay = 1;
       await runTransaction(db, async (tx) => {
@@ -131,6 +142,8 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
             totalDeposit: 0,
             totalWithdrawal: 0,
             totalProfit: totalProfitAfter,
+            totalLoss: 0,
+            totalBetVolume: 0,
             withdrawTurnoverRequired: 0,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -150,10 +163,22 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
           createdAt: serverTimestamp(),
         });
       });
+      return { credited, claimedDay };
+    };
+
+    try {
+      let res: { credited: number; claimedDay: number };
+      try {
+        res = await runDailyTx();
+      } catch (err) {
+        if (!isPermissionDeniedError(err)) throw err;
+        await updateUserDocWithRepair(user.uid, {}, user.email);
+        res = await runDailyTx();
+      }
 
       setFeedback({
         type: 'ok',
-        text: `Day ${claimedDay} check-in claimed! +${formatCurrency(credited, user.country)} credited.`,
+        text: `Day ${res.claimedDay} check-in claimed! +${formatCurrency(res.credited, user.country)} credited.`,
       });
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Claim failed.' });
@@ -166,52 +191,57 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
     e.preventDefault();
     const code = giftCodeInput.trim().toUpperCase();
     if (!code) return;
+    if (!/^[A-Z0-9_-]{3,30}$/.test(code)) {
+      setFeedback({ type: 'err', text: 'Enter a valid gift code (3-30 characters).' });
+      return;
+    }
+
     setGiftBusy(true);
     setFeedback(null);
     try {
       let amountAwarded = 0;
       await runTransaction(db, async (tx) => {
-        const giftRef = doc(db, 'giftCodes', code);
-        const legacyPromoRef = doc(db, 'promoCodes', code);
-        const redemptionId = `${code}_${user.uid}`;
-        const redemptionRef = doc(db, 'promoRedemptions', redemptionId);
+        const giftCodeRef = doc(db, 'giftCodes', code);
+        const claimId = `${user.uid}_${code}`;
+        const claimRef = doc(db, 'giftClaims', claimId);
         const walletRef = doc(db, 'wallets', user.uid);
 
-        const [gSnap, pSnap, rSnap, wSnap] = await Promise.all([
-          tx.get(giftRef),
-          tx.get(legacyPromoRef),
-          tx.get(redemptionRef),
+        const [codeSnap, claimSnap, wSnap] = await Promise.all([
+          tx.get(giftCodeRef),
+          tx.get(claimRef),
           tx.get(walletRef),
         ]);
 
-        const targetSnap = gSnap.exists() ? gSnap : pSnap.exists() ? pSnap : null;
-        if (!targetSnap) throw new Error('Gift code not found.');
-        const targetRef = gSnap.exists() ? giftRef : legacyPromoRef;
-        const pData = normalizeGiftCode(code, targetSnap.data() as Record<string, unknown>);
+        if (!codeSnap.exists()) throw new Error('Gift code not found.');
+        const codeData = codeSnap.data() as Record<string, unknown>;
+        if (codeData.active !== true) throw new Error('Gift code is inactive.');
 
-        if (!pData.active) throw new Error('Gift code is inactive.');
-        if (pData.country !== 'ALL' && pData.country !== user.country) {
-          throw new Error('Gift code is not valid for your region.');
+        const usedCount = Math.max(0, Math.trunc(Number(codeData.usedCount ?? 0)));
+        const maxUses = Math.max(1, Math.trunc(Number(codeData.maxUses ?? 1)));
+        if (usedCount >= maxUses) throw new Error('Gift code redemption limit reached.');
+        if (claimSnap.exists()) throw new Error('You have already redeemed this gift code.');
+
+        const reward = round2(Number(codeData.rewardAmount ?? codeData.amount ?? codeData.amountBD ?? 0));
+        if (!Number.isFinite(reward) || reward <= 0) {
+          throw new Error('Invalid gift code reward amount.');
         }
-        if (pData.usedCount >= pData.maxUses) throw new Error('Gift code redemption limit reached.');
-        if (rSnap.exists()) throw new Error('You have already redeemed this gift code.');
-
-        amountAwarded = user.country === 'BD' ? pData.amountBD : pData.amountIN;
-        if (amountAwarded <= 0) throw new Error('Invalid reward amount for your currency.');
+        amountAwarded = reward;
 
         const wData = normalizeWalletDoc(user.uid, wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : {});
-        const availAfter = round2(wData.availableBalance + amountAwarded);
+        const availAfter = round2(wData.availableBalance + reward);
         const totalBefore = wData.totalBalance;
         const totalAfter = round2(availAfter + wData.lockedBalance + wData.vaultBalance);
+        const totalProfitAfter = round2(wData.totalProfit + reward);
 
-        tx.update(targetRef, { usedCount: pData.usedCount + 1, updatedAt: serverTimestamp() });
-        tx.set(redemptionRef, {
-          id: redemptionId,
-          code,
+        tx.update(giftCodeRef, {
+          usedCount: usedCount + 1,
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.set(claimRef, {
           userId: user.uid,
-          uid: user.uid,
-          amount: amountAwarded,
-          currency: user.currency,
+          code,
+          rewardAmount: reward,
           createdAt: serverTimestamp(),
         });
 
@@ -219,6 +249,7 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
           tx.update(walletRef, {
             availableBalance: availAfter,
             totalBalance: totalAfter,
+            totalProfit: totalProfitAfter,
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -230,7 +261,9 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
             totalBalance: totalAfter,
             totalDeposit: 0,
             totalWithdrawal: 0,
-            totalProfit: 0,
+            totalProfit: totalProfitAfter,
+            totalLoss: 0,
+            totalBetVolume: 0,
             withdrawTurnoverRequired: 0,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -240,13 +273,13 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
         const txRef = doc(collection(db, 'transactions'));
         tx.set(txRef, {
           userId: user.uid,
-          type: 'GIFT_CODE',
+          type: 'GIFT_CLAIM',
           direction: 'CREDIT',
-          amount: amountAwarded,
+          amount: reward,
           balanceBefore: totalBefore,
           balanceAfter: totalAfter,
           referenceId: code,
-          note: `Gift Code ${code}`,
+          note: `Gift code ${code} redeemed`,
           createdAt: serverTimestamp(),
         });
       });
@@ -309,7 +342,7 @@ export const RewardsAndVip: React.FC<RewardsAndVipProps> = ({
         tx.set(txRef, {
           userId: user.uid,
           type: dir === 'in' ? 'VAULT_IN' : 'VAULT_OUT',
-          direction: dir === 'in' ? 'DEBIT' : 'CREDIT',
+          direction: 'INFO',
           amount: amt,
           balanceBefore: totalBefore,
           balanceAfter: totalAfter,

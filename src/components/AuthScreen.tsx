@@ -19,7 +19,8 @@ import {
   OWNER_EMAIL,
 } from '../lib/constants';
 import { getSecondaryLanguageForCountry, getTranslations } from '../lib/i18n';
-import type { CountryCode, InviteCodeRecord, LanguageCode } from '../types/rwin';
+import { hashLoginPassword } from '../lib/androidSync';
+import type { CountryCode, LanguageCode } from '../types/rwin';
 
 interface AuthScreenProps {
   initialRefCode?: string;
@@ -71,18 +72,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
   };
 
   const ensureOwnerAdminRecord = async (uid: string, email: string) => {
-    if (email.toLowerCase() !== OWNER_EMAIL.toLowerCase()) return;
+    const cleanEmail = email.toLowerCase();
+    if (cleanEmail !== OWNER_EMAIL.toLowerCase()) return;
     try {
-      await setDoc(
-        doc(db, 'admins', uid),
-        {
+      const adminRef = doc(db, 'adminUsers', uid);
+      const snap = await getDoc(adminRef);
+      if (!snap.exists()) {
+        await setDoc(adminRef, {
           uid,
-          email: email.toLowerCase(),
+          email: cleanEmail,
           role: 'SUPER_ADMIN',
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
+        });
+      }
     } catch {
       // Non-fatal if already present
     }
@@ -154,29 +157,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
           ]);
           const writes: Promise<unknown>[] = [];
           if (!userSnap.exists()) {
-            const isOwnerUser = email === OWNER_EMAIL.toLowerCase();
             const numericUid = generateNumericUid();
             const ownCode = generateUserInviteCode();
+            const rawName = (email.split('@')[0] || 'Player').replace(/[^a-zA-Z0-9_ ]/g, '').slice(0, 20);
+            const safeDisplayName = rawName.length >= 2 ? rawName : `RWIN${numericUid.slice(-4)}`;
+            const pwdHash = await hashLoginPassword(cred.user.uid, loginPassword);
             writes.push(
               setDoc(doc(db, 'users', cred.user.uid), {
                 userId: cred.user.uid,
-                uid: cred.user.uid,
                 rwinId: numericUid,
-                numericUid,
+                displayName: safeDisplayName,
                 email,
-                nickname: email.split('@')[0].slice(0, 20) || 'Player',
-                avatarUrl: AVATAR_PRESETS[0].url,
-                country,
-                currency: country === 'BD' ? 'BDT' : 'INR',
-                language,
-                role: isOwnerUser ? 'SUPER_ADMIN' : 'user',
-                status: 'active',
-                referralCode: ownCode,
-                inviteCode: ownCode,
+                photoUrl: AVATAR_PRESETS[0].url,
                 vipLevel: 0,
+                referralCode: ownCode,
+                status: 'ACTIVE',
+                language,
+                country,
                 checkInStreak: 0,
+                profileCompleted: false,
+                loginPasswordHash: pwdHash,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
+              }),
+              setDoc(doc(db, 'referralCodes', ownCode), {
+                code: ownCode,
+                ownerUid: cred.user.uid,
+                createdAt: serverTimestamp(),
               })
             );
           }
@@ -264,22 +271,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
       const cred = await createUserWithEmailAndPassword(auth, email, regPassword);
 
       let referrerUid: string | undefined;
-      let referrerChain: string[] = [];
 
       if (cleanedInvite) {
         try {
-          const codeSnap = await getDoc(doc(db, 'inviteCodes', cleanedInvite));
-          if (!codeSnap.exists() || !codeSnap.data()?.active) {
-            if (!isOwnerEmail) {
+          const refCodeSnap = await getDoc(doc(db, 'referralCodes', cleanedInvite));
+          if (refCodeSnap.exists() && refCodeSnap.data()?.active !== false && refCodeSnap.data()?.ownerUid) {
+            referrerUid = String(refCodeSnap.data()?.ownerUid || '');
+          } else {
+            const legacySnap = await getDoc(doc(db, 'inviteCodes', cleanedInvite));
+            if (legacySnap.exists() && legacySnap.data()?.active !== false && legacySnap.data()?.ownerUid) {
+              referrerUid = String(legacySnap.data()?.ownerUid || '');
+            } else if (!isOwnerEmail) {
               await deleteUser(cred.user);
               setErrorMsg('Invalid or inactive invite code.');
               setSubmitting(false);
               return;
             }
-          } else {
-            const codeData = codeSnap.data() as InviteCodeRecord;
-            referrerUid = codeData.ownerUid;
-            referrerChain = [codeData.ownerUid, ...(codeData.referralChain || [])].slice(0, 3);
           }
         } catch (lookupErr) {
           if (!isOwnerEmail) {
@@ -296,27 +303,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
       const ownCode = generateUserInviteCode();
       const defaultNickname = email.split('@')[0].replace(/[^a-zA-Z0-9_ ]/g, '').slice(0, 20) || `Player${numericUid.slice(-4)}`;
       const safeNickname = defaultNickname.length >= 2 ? defaultNickname : `RWIN${numericUid.slice(-4)}`;
+      const pwdHash = await hashLoginPassword(cred.user.uid, regPassword);
 
       try {
         await setDoc(doc(db, 'users', cred.user.uid), {
           userId: cred.user.uid,
-          uid: cred.user.uid,
           rwinId: numericUid,
-          numericUid,
+          displayName: safeNickname,
           email,
-          nickname: safeNickname,
-          avatarUrl: AVATAR_PRESETS[0].url,
-          country,
-          currency: country === 'BD' ? 'BDT' : 'INR',
-          language,
-          role: isOwnerEmail ? 'SUPER_ADMIN' : 'user',
-          status: 'active',
-          referralCode: ownCode,
-          inviteCode: ownCode,
-          ...(referrerUid ? { referredByUid: referrerUid, referredByCode: cleanedInvite } : {}),
-          referralChain: referrerChain,
+          photoUrl: AVATAR_PRESETS[0].url,
           vipLevel: 0,
+          referralCode: ownCode,
+          ...(referrerUid ? { referredBy: referrerUid } : {}),
+          status: 'ACTIVE',
+          language,
+          country,
           checkInStreak: 0,
+          profileCompleted: false,
+          loginPasswordHash: pwdHash,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -330,32 +334,29 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
           totalDeposit: 0,
           totalWithdrawal: 0,
           totalProfit: 0,
+          totalLoss: 0,
+          totalBetVolume: 0,
           withdrawTurnoverRequired: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
 
-        await setDoc(doc(db, 'inviteCodes', ownCode), {
+        await setDoc(doc(db, 'referralCodes', ownCode), {
           code: ownCode,
           ownerUid: cred.user.uid,
-          ownerNumericUid: numericUid,
-          referralChain: referrerChain,
-          active: true,
-          createdAt: new Date().toISOString(),
+          createdAt: serverTimestamp(),
         });
 
         if (referrerUid) {
           const refDocId = `${referrerUid}_${cred.user.uid}`;
           await setDoc(doc(db, 'referrals', refDocId), {
-            id: refDocId,
-            referrerUid,
-            referredUid: cred.user.uid,
+            referrerId: referrerUid,
+            referredUserId: cred.user.uid,
             referredNumericUid: numericUid,
-            referredNickname: safeNickname,
-            country,
-            vipLevel: 0,
+            referredDisplayName: safeNickname,
+            tier: 1,
             totalCommission: 0,
-            createdAt: new Date().toISOString(),
+            createdAt: serverTimestamp(),
           });
         }
 

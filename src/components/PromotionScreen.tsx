@@ -10,7 +10,7 @@ import {
 } from 'firebase/firestore';
 import { ArrowLeft, Check, ChevronRight, Copy, Gift, Link2, Search, Sparkles, Users, X } from 'lucide-react';
 import { auth, db } from '../lib/firebase';
-import { formatCurrency, formatLocalTime, round2 } from '../lib/constants';
+import { formatCurrency, formatLocalTime, round2, safeToDate } from '../lib/constants';
 import { normalizeWalletDoc } from '../lib/androidSync';
 import { getTranslations } from '../lib/i18n';
 import type {
@@ -41,7 +41,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
   const [uidSearch, setUidSearch] = useState('');
   const [selectedRefUser, setSelectedRefUser] = useState<ReferralRecord | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [promoDetail, setPromoDetail] = useState<{ title: string; subtitle: string } | null>(null);
+  const [promoDetail, setPromoDetail] = useState<PromotionItem | null>(null);
 
   const claimingRef = useRef<Set<string>>(new Set());
 
@@ -51,11 +51,30 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
     const uid = user?.uid || auth.currentUser?.uid;
     if (!auth.currentUser || !uid) return;
     const unsubRef = onSnapshot(
-      query(collection(db, 'referrals'), where('referrerUid', '==', uid)),
+      query(collection(db, 'referrals'), where('referrerId', '==', uid)),
       (snap) => {
         setReferrals(
           snap.docs
-            .map((d) => d.data() as ReferralRecord)
+            .map((d) => {
+              const r = d.data() as Record<string, unknown>;
+              const referredUid = String(r.referredUserId || r.referredUid || '');
+              const referrerUid = String(r.referrerId || r.referrerUid || uid);
+              return {
+                id: d.id,
+                referrerId: referrerUid,
+                referrerUid,
+                referredUserId: referredUid,
+                referredUid,
+                referredNumericUid: String(r.referredNumericUid || '-'),
+                referredDisplayName: String(r.referredDisplayName || r.referredNickname || 'Player'),
+                referredNickname: String(r.referredDisplayName || r.referredNickname || 'Player'),
+                country: (r.country === 'IN' ? 'IN' : user.country) as ReferralRecord['country'],
+                vipLevel: Math.max(0, Math.trunc(Number(r.vipLevel ?? 0))),
+                tier: Math.max(1, Math.trunc(Number(r.tier ?? 1))),
+                totalCommission: round2(Number(r.totalCommission ?? 0) || 0),
+                createdAt: safeToDate(r.createdAt).toISOString(),
+              };
+            })
             .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
         );
       },
@@ -78,7 +97,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
       unsubRef();
       unsubComm();
     };
-  }, [user?.uid]);
+  }, [user.country, user?.uid]);
 
   // Auto-claim pending referral commissions safely into the user's own wallet
   useEffect(() => {
@@ -131,10 +150,11 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
     }
   }, [commissions, user.uid]);
 
-  const totalCommission = useMemo(
-    () => commissions.reduce((sum, c) => sum + (Number(c.amount) || 0), 0),
-    [commissions]
-  );
+  const totalCommission = useMemo(() => {
+    const fromComm = commissions.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+    const fromRefs = referrals.reduce((sum, r) => sum + (Number(r.totalCommission) || 0), 0);
+    return round2(Math.max(fromComm, fromRefs));
+  }, [commissions, referrals]);
 
   const filteredReferrals = useMemo(() => {
     const q = uidSearch.trim().toLowerCase();
@@ -337,14 +357,28 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
             <button
               key={p.id}
               type="button"
-              onClick={() => setPromoDetail({ title: p.title, subtitle: p.subtitle })}
+              onClick={() => setPromoDetail(p)}
               className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50/70 transition-colors"
             >
               <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-extrabold text-slate-900">{p.title}</div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs sm:text-sm font-extrabold text-slate-900">{p.title}</span>
+                  {p.category && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-extrabold uppercase">
+                      {p.category}
+                    </span>
+                  )}
+                </div>
                 <div className="text-[11px] text-slate-500 mt-0.5 truncate">{p.subtitle}</div>
               </div>
-              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+              <div className="flex items-center gap-2 shrink-0">
+                {p.rewardAmount !== undefined && p.rewardAmount > 0 && (
+                  <span className="text-xs font-mono font-extrabold text-[#16A34A]">
+                    +{formatCurrency(p.rewardAmount, user.country)}
+                  </span>
+                )}
+                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+              </div>
             </button>
           ))}
         </div>
@@ -469,16 +503,48 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="max-w-sm w-full bg-white rounded-3xl border border-slate-200 p-5 shadow-xl space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-slate-900">{promoDetail.title}</h3>
+              <div className="min-w-0 pr-2">
+                {promoDetail.category && (
+                  <span className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold uppercase mb-1">
+                    {promoDetail.category}
+                  </span>
+                )}
+                <h3 className="text-base font-extrabold text-slate-900">{promoDetail.title}</h3>
+              </div>
               <button
                 type="button"
                 onClick={() => setPromoDetail(null)}
-                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600"
+                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600 shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-slate-600 leading-relaxed">{promoDetail.subtitle}</p>
+            <p className="text-xs text-slate-700 font-semibold leading-relaxed">{promoDetail.subtitle}</p>
+            {(promoDetail.rewardAmount !== undefined || promoDetail.minBetRequired !== undefined) && (
+              <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3 flex items-center justify-between text-xs">
+                {promoDetail.rewardAmount !== undefined && promoDetail.rewardAmount > 0 && (
+                  <div>
+                    <div className="text-[10px] text-amber-800 font-bold">Reward</div>
+                    <div className="font-mono font-extrabold text-[#16A34A]">
+                      +{formatCurrency(promoDetail.rewardAmount, user.country)}
+                    </div>
+                  </div>
+                )}
+                {promoDetail.minBetRequired !== undefined && promoDetail.minBetRequired > 0 && (
+                  <div className="text-right">
+                    <div className="text-[10px] text-amber-800 font-bold">Min Bet</div>
+                    <div className="font-mono font-extrabold text-slate-900">
+                      {formatCurrency(promoDetail.minBetRequired, user.country)}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+            {promoDetail.details && (
+              <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">
+                {promoDetail.details}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => setPromoDetail(null)}

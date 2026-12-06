@@ -12,7 +12,6 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -47,8 +46,19 @@ import {
   X,
 } from 'lucide-react';
 import { auth, db } from '../lib/firebase';
-import { AVATAR_PRESETS, formatCurrency, formatLocalTime, OWNER_EMAIL } from '../lib/constants';
-import { normalizeServiceRequest } from '../lib/androidSync';
+import {
+  AVATAR_PRESETS,
+  formatCurrency,
+  formatLocalTime,
+  OWNER_EMAIL,
+  resolveAvatarUrl,
+} from '../lib/constants';
+import {
+  compressImageToDataUrl,
+  hashLoginPassword,
+  normalizeServiceRequest,
+  updateUserDocWithRepair,
+} from '../lib/androidSync';
 import { getSecondaryLanguageForCountry, getTranslations } from '../lib/i18n';
 import type { LanguageCode, SupportRequest, UserProfile } from '../types/rwin';
 
@@ -113,8 +123,13 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
 
   useEffect(() => {
     setNickname(user.nickname || 'Player');
-    setSelectedAvatar(user.avatarUrl || AVATAR_PRESETS[0].url);
+    setSelectedAvatar(resolveAvatarUrl(user.avatarUrl || AVATAR_PRESETS[0].url));
   }, [user.avatarUrl, user.nickname]);
+
+  useEffect(() => {
+    setSettingsMsg(null);
+    setSupportMsg(null);
+  }, [section]);
 
   useEffect(() => {
     const uid = user?.uid || auth.currentUser?.uid;
@@ -153,11 +168,16 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
     setSavingProfile(true);
     setSettingsMsg(null);
     try {
-      await updateDoc(doc(db, 'users', user.uid), {
-        nickname: trimmed,
-        avatarUrl: selectedAvatar,
-        updatedAt: serverTimestamp(),
-      });
+      await updateUserDocWithRepair(
+        user.uid,
+        {
+          displayName: trimmed,
+          photoUrl: selectedAvatar,
+          language,
+          profileCompleted: true,
+        },
+        user.email
+      );
       setSettingsMsg({ type: 'ok', text: 'Profile updated successfully.' });
     } catch (err) {
       setSettingsMsg({
@@ -187,6 +207,12 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
       const cred = EmailAuthProvider.credential(user.email, currentPassword);
       await reauthenticateWithCredential(auth.currentUser, cred);
       await updatePassword(auth.currentUser, newPassword);
+      const pwdHash = await hashLoginPassword(user.uid, newPassword);
+      await updateUserDocWithRepair(
+        user.uid,
+        { loginPasswordHash: pwdHash },
+        user.email
+      );
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
@@ -201,32 +227,18 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
     }
   };
 
-  const handleScreenshotSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleScreenshotSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const maxDim = 800;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const r = Math.min(maxDim / width, maxDim / height);
-          width = Math.round(width * r);
-          height = Math.round(height * r);
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0, width, height);
-          setSupportScreenshot(canvas.toDataURL('image/jpeg', 0.65));
-        }
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressImageToDataUrl(file, 320000);
+      setSupportScreenshot(compressed);
+    } catch (err) {
+      setSupportMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to process image.',
+      });
+    }
   };
 
   const handleSubmitTicket = async (e: React.FormEvent) => {
@@ -235,12 +247,10 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
     setSupportBusy(true);
     setSupportMsg(null);
     try {
-      const id = `sup_${user.uid.slice(0, 6)}_${Date.now()}`;
-      await setDoc(doc(db, 'serviceRequests', id), {
-        id,
+      await setDoc(doc(collection(db, 'serviceRequests')), {
         userId: user.uid,
+        userDisplayName: user.nickname,
         numericUid: user.numericUid,
-        nickname: user.nickname,
         country: user.country,
         category: supportCategory,
         subject: supportSubject.trim(),
@@ -278,7 +288,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
           >
             <div className="flex items-center gap-3.5">
               <img
-                src={user.avatarUrl || AVATAR_PRESETS[0].url}
+                src={resolveAvatarUrl(user.avatarUrl)}
                 alt={user.nickname}
                 referrerPolicy="no-referrer"
                 className="w-15 h-15 rounded-full object-cover border-2 border-white shadow-sm bg-white shrink-0"
@@ -681,7 +691,7 @@ export const AccountAndSettings: React.FC<AccountAndSettingsProps> = ({
                       type="button"
                       onClick={() => setSelectedAvatar(preset.url)}
                       className={`p-1.5 rounded-2xl border transition-all flex flex-col items-center gap-1 ${
-                        selectedAvatar === preset.url
+                        resolveAvatarUrl(selectedAvatar) === preset.url
                           ? 'border-[#F59E0B] bg-amber-50/70'
                           : 'border-slate-200 hover:border-slate-300'
                       }`}

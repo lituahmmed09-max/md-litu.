@@ -7,6 +7,7 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  setDoc,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -20,6 +21,7 @@ import {
   Plus,
   Search,
   Trash2,
+  Unlock,
   Users,
   X,
 } from 'lucide-react';
@@ -29,6 +31,7 @@ import {
   formatLocalTime,
   formatUsd,
   normalizeUserProfile,
+  OWNER_EMAIL,
   round2,
 } from '../../lib/constants';
 import {
@@ -44,6 +47,7 @@ import {
   normalizeServiceRequest,
   normalizeWalletDoc,
   normalizeWithdrawal,
+  updateUserDocWithRepair,
 } from '../../lib/androidSync';
 import { OwnerSubPanels } from './OwnerSubPanels';
 import type {
@@ -195,6 +199,12 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   // Visible feedback banner (never swallow errors silently)
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [adminDocConfirmed, setAdminDocConfirmed] = useState(false);
+
+  useEffect(() => {
+    setBannerError(null);
+    setBannerSuccess(null);
+  }, [activeTab]);
 
   const showSuccess = (msg: string) => {
     setBannerError(null);
@@ -220,7 +230,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   const [rawServiceRequests, setRawServiceRequests] = useState<{ id: string; raw: Record<string, unknown> }[]>([]);
   const [adminLogs, setAdminLogs] = useState<(AdminLogDoc & AuditLog)[]>([]);
 
-  // Users state & Balance Adjustment Modal (Requirement 3)
+  // Users state & Balance Adjustment / Manage Modals
   const [userSearch, setUserSearch] = useState('');
   const [adjustUser, setAdjustUser] = useState<UserProfile | null>(null);
   const [adjustMode, setAdjustMode] = useState<'add' | 'deduct'>('add');
@@ -229,6 +239,10 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   const [adjustNote, setAdjustNote] = useState('');
   const [adjustSaving, setAdjustSaving] = useState(false);
   const [adjustModalError, setAdjustModalError] = useState<string | null>(null);
+  const [manageUser, setManageUser] = useState<UserProfile | null>(null);
+  const [manageVipLevel, setManageVipLevel] = useState('0');
+  const [manageCountry, setManageCountry] = useState<CountryCode>('BD');
+  const [manageSaving, setManageSaving] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Deposits / Withdrawals Queue state
@@ -344,7 +358,39 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    const uid = auth.currentUser?.uid || adminUser.uid;
+    if (!uid) return;
+    const email = (auth.currentUser?.email || adminUser.email || '').toLowerCase();
+
+    const unsubAdmin = onSnapshot(
+      doc(db, 'adminUsers', uid),
+      (snap) => {
+        if (snap.exists()) {
+          setAdminDocConfirmed(true);
+        } else {
+          setAdminDocConfirmed(false);
+          if (email === OWNER_EMAIL.toLowerCase()) {
+            void setDoc(doc(db, 'adminUsers', uid), {
+              uid,
+              email,
+              role: 'SUPER_ADMIN',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch((err) => console.warn('OwnerConsole adminUsers bootstrap warning:', err));
+          }
+        }
+      },
+      (err) => {
+        setAdminDocConfirmed(false);
+        console.warn('OwnerConsole adminUsers snapshot warning:', err);
+      }
+    );
+
+    return () => unsubAdmin();
+  }, [adminUser.uid, adminUser.email]);
+
+  useEffect(() => {
+    if (!auth.currentUser || !adminDocConfirmed) return;
     const unsubs = [
       onSnapshot(
         query(collection(db, 'users'), limit(300)),
@@ -433,7 +479,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
       ),
     ];
     return () => unsubs.forEach((u) => u());
-  }, []);
+  }, [adminDocConfirmed]);
 
   // Merge users + live walletsById so every user row reflects true wallet balance/turnover
   const users = useMemo(
@@ -599,6 +645,8 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
             totalDeposit: 0,
             totalWithdrawal: 0,
             totalProfit: 0,
+            totalLoss: 0,
+            totalBetVolume: 0,
             withdrawTurnoverRequired: turnoverAfter,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -645,15 +693,10 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   };
 
   const handleToggleSuspend = async (u: UserProfile) => {
-    const nextStatus = u.status === 'active' ? 'suspended' : 'active';
+    const nextStatus = u.status === 'active' ? 'SUSPENDED' : 'ACTIVE';
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'users', u.uid), {
-        status: nextStatus,
-        updatedAt: serverTimestamp(),
-      });
-      const logRef = doc(collection(db, 'adminLogs'));
-      batch.set(logRef, {
+      await updateUserDocWithRepair(u.uid, { status: nextStatus }, u.email);
+      await setDoc(doc(collection(db, 'adminLogs')), {
         adminUid: adminUser.uid,
         adminEmail: adminUser.email,
         action: 'TOGGLE_USER_STATUS',
@@ -662,10 +705,70 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
         details: `UID ${u.numericUid} -> ${nextStatus}`,
         createdAt: serverTimestamp(),
       });
-      await batch.commit();
       showSuccess(`User ${u.numericUid} status set to ${nextStatus}.`);
     } catch (err) {
       showError(err, `users/${u.uid}`);
+    }
+  };
+
+  const handleSaveUserManage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manageUser) return;
+    setManageSaving(true);
+    try {
+      const nextVip = Math.min(10, Math.max(0, Math.trunc(Number(manageVipLevel) || 0)));
+      const nextCountry: CountryCode = manageCountry === 'IN' ? 'IN' : 'BD';
+      await updateUserDocWithRepair(
+        manageUser.uid,
+        {
+          vipLevel: nextVip,
+          country: nextCountry,
+        },
+        manageUser.email
+      );
+      await setDoc(doc(collection(db, 'adminLogs')), {
+        adminUid: adminUser.uid,
+        adminEmail: adminUser.email,
+        action: 'UPDATE_USER_PROFILE',
+        targetType: 'user',
+        targetId: manageUser.uid,
+        details: `UID ${manageUser.numericUid}: VIP ${nextVip}, Country ${nextCountry}`,
+        createdAt: serverTimestamp(),
+      });
+      showSuccess(`Updated UID ${manageUser.numericUid} (VIP ${nextVip}, ${nextCountry}).`);
+      setManageUser(null);
+    } catch (err) {
+      showError(err, `Manage user (${manageUser.uid})`);
+    } finally {
+      setManageSaving(false);
+    }
+  };
+
+  const handleUnlockWalletName = async (u: UserProfile) => {
+    setManageSaving(true);
+    try {
+      await updateUserDocWithRepair(
+        u.uid,
+        { walletNameChangeAllowed: true },
+        u.email
+      );
+      await setDoc(doc(collection(db, 'adminLogs')), {
+        adminUid: adminUser.uid,
+        adminEmail: adminUser.email,
+        action: 'UNLOCK_WALLET_NAME',
+        targetType: 'user',
+        targetId: u.uid,
+        details: `Unlocked wallet holder name change for UID ${u.numericUid}`,
+        createdAt: serverTimestamp(),
+      });
+      showSuccess(`Unlocked wallet holder name change for UID ${u.numericUid}.`);
+      setManageUser((prev) =>
+        prev && prev.uid === u.uid ? { ...prev, walletNameChangeAllowed: true } : prev
+      );
+    } catch (err) {
+      showError(err, `Unlock wallet name (${u.uid})`);
+    } finally {
+      setManageSaving(false);
     }
   };
 
@@ -703,7 +806,9 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
 
         tx.update(depRef, {
           status: 'APPROVED',
-          creditedAmount: customAmt,
+          approvedAmount: customAmt,
+          adminRemarks: 'Approved by admin',
+          processedBy: adminUser.uid,
           updatedAt: serverTimestamp(),
         });
 
@@ -725,6 +830,8 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
             totalDeposit: totalDepositAfter,
             totalWithdrawal: 0,
             totalProfit: 0,
+            totalLoss: 0,
+            totalBetVolume: 0,
             withdrawTurnoverRequired: turnoverAfter,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -740,6 +847,15 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
           balanceAfter: totalAfter,
           referenceId: dep.id,
           note: `Deposit Approved ${dep.orderNo}`,
+          createdAt: serverTimestamp(),
+        });
+
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: dep.userId,
+          title: 'Deposit Approved',
+          message: `Your deposit ${dep.orderNo} of ${formatCurrency(customAmt, dep.country)} has been approved and credited.`,
+          type: 'DEPOSIT',
+          read: false,
           createdAt: serverTimestamp(),
         });
 
@@ -764,7 +880,18 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
       const batch = writeBatch(db);
       batch.update(doc(db, 'deposits', dep.id), {
         status: 'REJECTED',
+        approvedAmount: 0,
+        adminRemarks: 'Rejected by admin',
+        processedBy: adminUser.uid,
         updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(collection(db, 'notifications')), {
+        userId: dep.userId,
+        title: 'Deposit Rejected',
+        message: `Your deposit ${dep.orderNo} was rejected by admin.`,
+        type: 'DEPOSIT',
+        read: false,
+        createdAt: serverTimestamp(),
       });
       batch.set(doc(collection(db, 'adminLogs')), {
         adminUid: adminUser.uid,
@@ -820,16 +947,34 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
         const wdAmt = round2(Number(wData.amount ?? wd.amount));
         tx.update(wdRef, {
           status: 'PAID',
+          adminRemarks: 'Paid by admin',
+          processedBy: adminUser.uid,
           updatedAt: serverTimestamp(),
         });
 
         if (walSnap.exists()) {
           const wal = walSnap.data() as Record<string, unknown>;
+          const avail = round2(Number(wal.availableBalance ?? 0));
+          const lockedBefore = round2(Number(wal.lockedBalance ?? 0));
+          const vault = round2(Number(wal.vaultBalance ?? 0));
+          const lockedAfter = Math.max(0, round2(lockedBefore - wdAmt));
+          const totalAfter = round2(avail + lockedAfter + vault);
           tx.update(wRef, {
+            lockedBalance: lockedAfter,
+            totalBalance: totalAfter,
             totalWithdrawal: round2(Number(wal.totalWithdrawal ?? 0) + wdAmt),
             updatedAt: serverTimestamp(),
           });
         }
+
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: wd.userId,
+          title: 'Withdrawal Paid',
+          message: `Your withdrawal ${wd.orderNo} of ${formatCurrency(wdAmt, wd.country)} has been paid.`,
+          type: 'WITHDRAWAL',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
 
         tx.set(doc(collection(db, 'adminLogs')), {
           adminUid: adminUser.uid,
@@ -862,24 +1007,28 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
         const refundAmt = round2(Number(wData.amount ?? wd.amount));
         const wal = walSnap.exists() ? (walSnap.data() as Record<string, unknown>) : {};
         const availBefore = round2(Number(wal.availableBalance ?? 0));
-        const lockedBalance = round2(Number(wal.lockedBalance ?? 0));
+        const lockedBefore = round2(Number(wal.lockedBalance ?? 0));
         const vaultBalance = round2(Number(wal.vaultBalance ?? 0));
         const totalBefore = round2(
           wal.totalBalance !== undefined
             ? Number(wal.totalBalance)
-            : availBefore + lockedBalance + vaultBalance
+            : availBefore + lockedBefore + vaultBalance
         );
         const availAfter = round2(availBefore + refundAmt);
-        const totalAfter = round2(availAfter + lockedBalance + vaultBalance);
+        const lockedAfter = Math.max(0, round2(lockedBefore - refundAmt));
+        const totalAfter = round2(availAfter + lockedAfter + vaultBalance);
 
         tx.update(wdRef, {
           status: 'REJECTED',
+          adminRemarks: 'Rejected & refunded',
+          processedBy: adminUser.uid,
           updatedAt: serverTimestamp(),
         });
 
         if (walSnap.exists()) {
           tx.update(wRef, {
             availableBalance: availAfter,
+            lockedBalance: lockedAfter,
             totalBalance: totalAfter,
             updatedAt: serverTimestamp(),
           });
@@ -893,6 +1042,8 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
             totalDeposit: 0,
             totalWithdrawal: 0,
             totalProfit: 0,
+            totalLoss: 0,
+            totalBetVolume: 0,
             withdrawTurnoverRequired: 0,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -908,6 +1059,15 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
           balanceAfter: totalAfter,
           referenceId: wd.id,
           note: `Withdrawal Refund ${wd.orderNo}`,
+          createdAt: serverTimestamp(),
+        });
+
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: wd.userId,
+          title: 'Withdrawal Rejected',
+          message: `Your withdrawal ${wd.orderNo} was rejected and ${formatCurrency(refundAmt, wd.country)} was refunded to your wallet.`,
+          type: 'WITHDRAWAL',
+          read: false,
           createdAt: serverTimestamp(),
         });
 
@@ -1364,8 +1524,19 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
                   {filteredUsers.map((u) => (
                     <tr key={u.uid} className="hover:bg-slate-50/70">
                       <td className="py-3 pr-3">
-                        <div className="font-bold text-slate-900">{u.nickname}</div>
+                        <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                          <span>{u.nickname}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-mono font-bold">
+                            VIP {u.vipLevel}
+                          </span>
+                        </div>
                         <div className="font-mono text-slate-500">UID {u.numericUid} · {u.email}</div>
+                        {u.lockedWalletFullName && (
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            Wallet Holder: <span className="font-semibold text-slate-700">{u.lockedWalletFullName}</span>{' '}
+                            {u.walletNameChangeAllowed ? '(Unlocked)' : '(Locked)'}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 font-bold">{u.country} ({u.currency})</td>
                       <td className="py-3 px-3">
@@ -1399,7 +1570,7 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
                             u.status === 'active' ? 'text-[#16A34A]' : 'text-[#DC2626]'
                           }`}
                         >
-                          {u.status}
+                          {u.status === 'active' ? 'ACTIVE' : 'SUSPENDED'}
                         </span>
                       </td>
                       <td className="py-3 pl-3 text-right space-x-1.5 whitespace-nowrap">
@@ -1416,6 +1587,17 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
                           className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white font-bold"
                         >
                           Adjust
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManageUser(u);
+                            setManageVipLevel(String(u.vipLevel || 0));
+                            setManageCountry(u.country);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold"
+                        >
+                          Manage
                         </button>
                         <button
                           type="button"
@@ -1532,6 +1714,105 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
                       className="flex-1 h-10 rounded-xl bg-slate-900 text-white text-xs font-bold disabled:opacity-60"
                     >
                       {adjustSaving ? 'Applying...' : 'Apply'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {manageUser && (
+              <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+                <form
+                  onSubmit={handleSaveUserManage}
+                  className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-6 space-y-4 shadow-xl"
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-base font-extrabold text-slate-900">
+                        Manage User · {manageUser.nickname}
+                      </h3>
+                      <p className="text-xs font-mono text-slate-500 mt-0.5">
+                        UID {manageUser.numericUid} · {manageUser.email}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setManageUser(null)}
+                      className="text-xs font-bold text-slate-500"
+                    >
+                      Close
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        VIP Level (0–10)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10}
+                        step={1}
+                        value={manageVipLevel}
+                        onChange={(e) => setManageVipLevel(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm font-mono font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        Region / Country
+                      </label>
+                      <select
+                        value={manageCountry}
+                        onChange={(e) => setManageCountry(e.target.value as CountryCode)}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-bold"
+                      >
+                        <option value="BD">Bangladesh (BD / ৳)</option>
+                        <option value="IN">India (IN / ₹)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-600">Locked Wallet Holder Name</span>
+                      <span className="font-bold text-slate-900">
+                        {manageUser.lockedWalletFullName || 'Not set'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-500">
+                        {manageUser.walletNameChangeAllowed
+                          ? 'Unlocked for next wallet save'
+                          : 'Locked to holder name'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={manageSaving || manageUser.walletNameChangeAllowed}
+                        onClick={() => handleUnlockWalletName(manageUser)}
+                        className="px-3 h-8 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Unlock className="w-3.5 h-3.5" />
+                        <span>{manageUser.walletNameChangeAllowed ? 'Unlocked' : 'Unlock Name'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setManageUser(null)}
+                      className="flex-1 h-10 rounded-xl bg-slate-100 text-xs font-bold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={manageSaving}
+                      className="flex-1 h-10 rounded-xl bg-slate-900 text-white text-xs font-bold disabled:opacity-60"
+                    >
+                      {manageSaving ? 'Saving...' : 'Save Changes'}
                     </button>
                   </div>
                 </form>
