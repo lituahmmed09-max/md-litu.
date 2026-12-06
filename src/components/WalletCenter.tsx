@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   doc,
@@ -12,13 +12,20 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowDownLeft,
+  ArrowLeft,
   ArrowUpRight,
   Check,
   Copy,
   FileText,
+  History,
+  Info,
+  Landmark,
   Lock,
   Plus,
+  Smartphone,
   Upload,
+  Wallet,
+  X,
 } from 'lucide-react';
 import { auth, db } from '../lib/firebase';
 import {
@@ -53,7 +60,9 @@ interface WalletCenterProps {
   countryConfig: PlatformCountryConfig;
   appConfig: AppConfigDoc;
   language: LanguageCode;
-  initialMode?: 'deposit' | 'withdraw' | 'ledger';
+  initialMode?: 'overview' | 'deposit' | 'withdraw' | 'ledger';
+  onBack?: () => void;
+  onOpenVault?: () => void;
 }
 
 async function compressImageToDataUrl(file: File): Promise<string> {
@@ -88,18 +97,60 @@ async function compressImageToDataUrl(file: File): Promise<string> {
   });
 }
 
+function CircularRing({ pct, color, label, sub }: { pct: number; color: string; label: string; sub: string }) {
+  const safePct = Math.max(0, Math.min(100, pct));
+  const r = 34;
+  const circ = 2 * Math.PI * r;
+  const dash = (safePct / 100) * circ;
+
+  return (
+    <div className="flex flex-col items-center text-center">
+      <div className="relative w-22 h-22 flex items-center justify-center">
+        <svg className="w-22 h-22 -rotate-90" viewBox="0 0 80 80">
+          <circle cx="40" cy="40" r={r} fill="none" stroke="#E2E8F0" strokeWidth="7" />
+          <circle
+            cx="40"
+            cy="40"
+            r={r}
+            fill="none"
+            stroke={color}
+            strokeWidth="7"
+            strokeLinecap="round"
+            strokeDasharray={`${dash} ${circ}`}
+          />
+        </svg>
+        <span className="absolute text-xs font-black font-mono text-slate-900">
+          {safePct.toFixed(1)}%
+        </span>
+      </div>
+      <div className="mt-1.5 text-xs font-extrabold font-mono text-slate-900">{label}</div>
+      <div className="text-[11px] text-slate-500">{sub}</div>
+    </div>
+  );
+}
+
 export const WalletCenter: React.FC<WalletCenterProps> = ({
   user,
   countryConfig,
   appConfig,
   language,
-  initialMode = 'deposit',
+  initialMode = 'overview',
+  onBack,
+  onOpenVault,
 }) => {
   const t = getTranslations(language);
-  const [tab, setTab] = useState<'deposit' | 'withdraw' | 'ledger'>(initialMode);
+  const [tab, setTab] = useState<'overview' | 'deposit' | 'withdraw'>(
+    initialMode === 'ledger' ? 'overview' : initialMode
+  );
+  const [overviewListTab, setOverviewListTab] = useState<'ledger' | 'deposits' | 'withdrawals'>('ledger');
+  const [depHistoryMethod, setDepHistoryMethod] = useState<'ALL' | string>('ALL');
+  const [wdHistoryMethod, setWdHistoryMethod] = useState<'ALL' | 'EWALLET' | 'USDT'>('ALL');
+  const [addAccountOpen, setAddAccountOpen] = useState(false);
+
+  const historySectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    setTab(initialMode);
+    setTab(initialMode === 'ledger' ? 'overview' : initialMode);
   }, [initialMode]);
 
   const usdtDepRate = user.country === 'BD' ? appConfig.usdtDepositRate : appConfig.usdtInrDepositRate;
@@ -143,6 +194,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   // Deposit form state
   const [depositAmount, setDepositAmount] = useState('');
   const [depositTxId, setDepositTxId] = useState('');
+  const [depositNote, setDepositNote] = useState('');
   const [receiptDataUrl, setReceiptDataUrl] = useState('');
   const [depositBusy, setDepositBusy] = useState(false);
   const [depositMsg, setDepositMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -161,7 +213,6 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const [deposits, setDeposits] = useState<DepositOrder[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalOrder[]>([]);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
-  const [ledgerFilter, setLedgerFilter] = useState<string>('all');
 
   useEffect(() => {
     const uid = user?.uid || auth.currentUser?.uid;
@@ -225,16 +276,33 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   }, [savedAccountsForMethod, selectedAccountId]);
 
   const dynamicDepositChips = useMemo(() => {
-    if (!activeDepositChannel) return [500, 1000, 2000, 5000];
+    if (!activeDepositChannel) return [100, 300, 700, 1500, 3000, 10000];
     const min = activeDepositChannel.minDeposit;
     const max = activeDepositChannel.maxDeposit;
-    const candidates =
+    const presets =
       activeDepositChannel.method === 'usdt'
-        ? [min, 20, 50, 100, 500, max]
-        : [min, Math.round(min * 2.5), Math.round(min * 5), Math.round(min * 10), Math.round(min * 25), max];
-    const unique = Array.from(new Set(candidates.filter((v) => v >= min && v <= max)));
-    return unique.slice(0, 5);
+        ? [3, 5, 15, 25, 50, 100, 200, 300, 500]
+        : [100, 300, 700, 1500, 3000, 10000, 20000, 30000, 50000];
+    const filtered = presets.filter((v) => v >= min && v <= max);
+    if (filtered.length >= 3) return filtered;
+    return Array.from(
+      new Set([min, Math.round(min * 2), Math.round(min * 5), Math.round(min * 10), max])
+    )
+      .filter((v) => v >= min && v <= max)
+      .slice(0, 6);
   }, [activeDepositChannel]);
+
+  const dynamicWithdrawChips = useMemo(() => {
+    if (!activeWithdrawChannel) return [100, 700, 10000, 25000];
+    const min = activeWithdrawChannel.minWithdraw;
+    const max = activeWithdrawChannel.maxWithdraw;
+    const presets =
+      activeWithdrawChannel.method === 'usdt'
+        ? [10, 25, 50, 100, 250, 500]
+        : [100, 500, 700, 3000, 10000, 25000];
+    const filtered = presets.filter((v) => v >= min && v <= max);
+    return filtered.length > 0 ? filtered.slice(0, 4) : [min, Math.min(max, min * 5)];
+  }, [activeWithdrawChannel]);
 
   const todayLocalDate = getLocalDateString(user.country);
   const withdrawalsUsedToday = user.todayWithdrawDate === todayLocalDate ? user.todayWithdrawCount || 0 : 0;
@@ -277,7 +345,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       setDepositMsg({ type: 'err', text: `Amount must be between ${rangeText}.` });
       return;
     }
-    if (depositTxId.trim().length < 3) {
+    if (!isDepositUsdt && depositTxId.trim().length < 3) {
       setDepositMsg({ type: 'err', text: 'Please enter a valid External TxID / Reference.' });
       return;
     }
@@ -289,6 +357,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
     try {
       const depId = `dep_${user.uid.slice(0, 6)}_${Date.now()}`;
       const orderNo = `RC${Date.now().toString().slice(-8)}${Math.floor(10 + Math.random() * 89)}`;
+      const txRefVal = depositTxId.trim() || depositNote.trim() || `USDT-${orderNo}`;
 
       await setDoc(doc(db, 'deposits', depId), {
         id: depId,
@@ -302,8 +371,9 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
         channel: activeDepositChannel.channel,
         amount: localAmount,
         usdAmount,
-        trxId: depositTxId.trim(),
-        txId: depositTxId.trim(),
+        trxId: txRefVal,
+        txId: txRefVal,
+        ...(depositNote.trim() ? { adminNote: depositNote.trim().slice(0, 200) } : {}),
         ...(receiptDataUrl ? { receiptDataUrl } : {}),
         status: 'PENDING',
         createdAt: serverTimestamp(),
@@ -312,6 +382,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
 
       setDepositAmount('');
       setDepositTxId('');
+      setDepositNote('');
       setReceiptDataUrl('');
       setDepositMsg({
         type: 'ok',
@@ -365,6 +436,7 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       setSelectedAccountId(nextAcc.id);
       setNewAccNumber('');
       setNewAccMeta('');
+      setAddAccountOpen(false);
     } catch (err) {
       setWithdrawMsg({ type: 'err', text: err instanceof Error ? err.message : 'Unable to save payout account.' });
     } finally {
@@ -520,101 +592,401 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
     }
   };
 
-  const filteredLedger = useMemo(() => {
-    if (ledgerFilter === 'all') return transactions;
-    return transactions.filter((tx) => {
-      const tUpper = tx.type.toUpperCase();
-      if (ledgerFilter === 'deposit') return tUpper.includes('DEPOSIT') || tUpper === 'ADMIN_CREDIT';
-      if (ledgerFilter === 'withdraw') return tUpper.includes('WITHDRAW') || tUpper === 'ADMIN_DEBIT';
-      if (ledgerFilter === 'bet') return tUpper.includes('BET_STAKE') || tUpper === 'BET';
-      if (ledgerFilter === 'win') return tUpper.includes('BET_WIN') || tUpper === 'WIN';
-      if (ledgerFilter === 'daily_reward') return tUpper.includes('DAILY') || tUpper.includes('GIFT');
-      if (ledgerFilter === 'commission') return tUpper.includes('COMMISSION');
-      return true;
-    });
-  }, [ledgerFilter, transactions]);
+  const totalFunds = Math.max(0.01, (user.balance || 0) + (user.vaultBalance || 0));
+  const mainPct = (user.balance / totalFunds) * 100;
+  const vaultPct = ((user.vaultBalance || 0) / totalFunds) * 100;
+
+  const filteredDeposits = useMemo(() => {
+    if (depHistoryMethod === 'ALL') return deposits;
+    return deposits.filter((d) => d.method.toLowerCase() === depHistoryMethod.toLowerCase());
+  }, [depHistoryMethod, deposits]);
+
+  const filteredWithdrawals = useMemo(() => {
+    if (wdHistoryMethod === 'ALL') return withdrawals;
+    if (wdHistoryMethod === 'USDT') return withdrawals.filter((w) => w.method.toLowerCase() === 'usdt');
+    return withdrawals.filter((w) => w.method.toLowerCase() !== 'usdt');
+  }, [wdHistoryMethod, withdrawals]);
+
+  const channelIcon = (method: PaymentMethod) => {
+    if (method === 'usdt') return <span className="text-sm font-black">₮</span>;
+    if (method === 'bank') return <Landmark className="w-4 h-4" />;
+    return <Smartphone className="w-4 h-4" />;
+  };
 
   return (
-    <div className="space-y-5">
-      {/* Balance Header */}
-      <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="text-xs font-semibold text-slate-500">{t.totalBalance}</div>
-          <div className="text-3xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
-            {formatCurrency(user.balance, user.country)}
+    <div className="space-y-4">
+      {/* ================= OVERVIEW: MAIN WALLET (00:13) ================= */}
+      {tab === 'overview' && (
+        <div className="space-y-4">
+          <div
+            className="-mx-3 sm:mx-0 sm:rounded-3xl px-4 pt-3.5 pb-12 text-slate-950 shadow-sm"
+            style={{ background: 'linear-gradient(180deg, #FACC15 0%, #F59E0B 100%)' }}
+          >
+            <div className="flex items-center justify-between">
+              {onBack ? (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="w-8 h-8 rounded-full bg-white/30 hover:bg-white/50 flex items-center justify-center"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              ) : (
+                <div className="w-8" />
+              )}
+              <h1 className="text-base font-extrabold font-display">Main Wallet</h1>
+              <div className="w-8" />
+            </div>
+
+            <div className="mt-4 flex flex-col items-center text-center">
+              <div className="w-10 h-10 rounded-xl bg-white/90 text-[#D97706] flex items-center justify-center shadow-2xs">
+                <Wallet className="w-5 h-5" />
+              </div>
+              <div className="mt-2 text-3xl font-black font-mono tabular-nums text-white drop-shadow-2xs">
+                {formatCurrency(user.balance, user.country)}
+              </div>
+              <div className="text-xs font-semibold text-white/90">Total balance</div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 text-center text-white">
+              <div>
+                <div className="text-sm font-black font-mono tabular-nums">
+                  {formatCurrency(user.totalWithdraw || 0, user.country)}
+                </div>
+                <div className="text-[11px] text-white/85">Total Withdrawal amount</div>
+              </div>
+              <div>
+                <div className="text-sm font-black font-mono tabular-nums">
+                  {formatCurrency(user.totalDeposit || 0, user.country)}
+                </div>
+                <div className="text-[11px] text-white/85">Total deposit amount</div>
+              </div>
+            </div>
           </div>
-          <div className="mt-1.5 text-xs text-slate-500 flex flex-wrap items-center gap-3">
-            <span>
-              Vault:{' '}
-              <strong className="font-mono text-slate-800">
-                {formatCurrency(user.vaultBalance || 0, user.country)}
-              </strong>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              Turnover Lock:{' '}
-              <strong className="font-mono text-slate-800">
+
+          {/* White Rings + Actions Card */}
+          <div className="-mt-9 bg-white rounded-3xl border border-slate-200/80 p-5 shadow-sm space-y-5">
+            <div className="grid grid-cols-2 gap-4">
+              <CircularRing
+                pct={mainPct}
+                color="#F59E0B"
+                label={formatCurrency(user.balance, user.country)}
+                sub="Main wallet"
+              />
+              <CircularRing
+                pct={vaultPct}
+                color="#10B981"
+                label={formatCurrency(user.vaultBalance || 0, user.country)}
+                sub="Safe vault"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onOpenVault?.()}
+              className="w-full h-11 rounded-full font-extrabold text-sm text-slate-950 shadow-xs hover:brightness-95 transition-all"
+              style={{ background: 'linear-gradient(135deg, #FDE047 0%, #FACC15 100%)' }}
+            >
+              Safe Vault &amp; Rewards
+            </button>
+
+            <div className="grid grid-cols-4 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setTab('deposit')}
+                className="flex flex-col items-center gap-1.5 text-center group"
+              >
+                <span className="w-11 h-11 rounded-2xl bg-amber-50 text-[#D97706] flex items-center justify-center group-hover:scale-105 transition-transform">
+                  <ArrowDownLeft className="w-5 h-5" />
+                </span>
+                <span className="text-[11px] font-bold text-slate-700 leading-tight">{t.deposit}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTab('withdraw')}
+                className="flex flex-col items-center gap-1.5 text-center group"
+              >
+                <span className="w-11 h-11 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center group-hover:scale-105 transition-transform">
+                  <ArrowUpRight className="w-5 h-5" />
+                </span>
+                <span className="text-[11px] font-bold text-slate-700 leading-tight">{t.withdraw}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOverviewListTab('deposits')}
+                className="flex flex-col items-center gap-1.5 text-center group"
+              >
+                <span className="w-11 h-11 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center group-hover:scale-105 transition-transform">
+                  <FileText className="w-5 h-5" />
+                </span>
+                <span className="text-[11px] font-bold text-slate-700 leading-tight">Deposit history</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOverviewListTab('withdrawals')}
+                className="flex flex-col items-center gap-1.5 text-center group"
+              >
+                <span className="w-11 h-11 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center group-hover:scale-105 transition-transform">
+                  <History className="w-5 h-5" />
+                </span>
+                <span className="text-[11px] font-bold text-slate-700 leading-tight">
+                  Withdrawal history
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Total Profit / Trade Target 2 Cards */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="rounded-2xl bg-[#FFFBEB] border border-amber-200/80 p-3.5">
+              <div className="text-[11px] font-bold text-amber-800">Main Wallet</div>
+              <div className="text-base font-black font-mono text-slate-900 mt-0.5">
+                {formatCurrency(user.balance, user.country)}
+              </div>
+              <div className="text-[10px] text-slate-500 mt-0.5">
+                Profit {formatCurrency(user.totalProfit || 0, user.country)}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[#FFFBEB] border border-amber-200/80 p-3.5">
+              <div className="text-[11px] font-bold text-amber-800">Trade Target</div>
+              <div className="text-base font-black font-mono text-slate-900 mt-0.5">
                 {formatCurrency(user.turnoverRequired || 0, user.country)}
-              </strong>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              Daily Withdrawals:{' '}
-              <strong className="font-mono text-slate-800">
-                {withdrawalsUsedToday}/{maxDailyWithdrawals}
-              </strong>
-            </span>
+              </div>
+              <div className="text-[10px] text-slate-500 mt-0.5">
+                Volume {formatCurrency(user.totalBet || 0, user.country)}
+              </div>
+            </div>
+          </div>
+
+          {/* 3 Filter Pills (Ledger | Deposit History | Withdrawal History) */}
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { id: 'ledger', label: 'Ledger' },
+                { id: 'deposits', label: 'Deposit History' },
+                { id: 'withdrawals', label: 'Withdrawal Histo...' },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setOverviewListTab(pill.id)}
+                className={`py-2 px-2 rounded-full text-xs font-extrabold transition-all truncate ${
+                  overviewListTab === pill.id
+                    ? 'bg-[#FACC15] text-slate-950 shadow-2xs'
+                    : 'bg-white border border-slate-200 text-slate-600'
+                }`}
+              >
+                {pill.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Records List */}
+          <div className="space-y-2.5">
+            {overviewListTab === 'ledger' &&
+              (transactions.length === 0 ? (
+                <div className="bg-white rounded-2xl border border-slate-200/70 p-8 text-center text-xs text-slate-400">
+                  No ledger entries yet.
+                </div>
+              ) : (
+                transactions.slice(0, 25).map((tx) => {
+                  const isPos = tx.amount >= 0;
+                  return (
+                    <div
+                      key={tx.id}
+                      className="rounded-2xl overflow-hidden bg-white border border-slate-200/80 shadow-2xs"
+                    >
+                      <div
+                        className={`px-3.5 py-2 flex items-center justify-between text-white text-xs font-extrabold ${
+                          isPos ? 'bg-[#10B981]' : 'bg-[#F97316]'
+                        }`}
+                      >
+                        <span className="truncate">{tx.type.replace(/_/g, ' ')}</span>
+                        <span className="font-mono">
+                          {isPos
+                            ? `+${formatCurrency(tx.amount, tx.country)}`
+                            : formatCurrency(tx.amount, tx.country)}
+                        </span>
+                      </div>
+                      <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-600 truncate">{tx.title}</span>
+                        <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                          {formatLocalTime(tx.createdAt, user.country)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })
+              ))}
+
+            {overviewListTab === 'deposits' &&
+              (deposits.length === 0 ? (
+                <div className="bg-white rounded-2xl border border-slate-200/70 p-8 text-center text-xs text-slate-400">
+                  No deposit orders found.
+                </div>
+              ) : (
+                deposits.map((dep) => (
+                  <div
+                    key={dep.id}
+                    className="bg-white rounded-2xl border border-slate-200/80 p-3.5 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="text-xs font-mono font-bold text-slate-900">{dep.orderNo}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {dep.method.toUpperCase()} · {dep.txId}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400">
+                        {formatLocalTime(dep.createdAt, user.country)}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-sm font-black font-mono text-slate-900">
+                        {formatCurrency(dep.creditedAmount ?? dep.amount, dep.country)}
+                      </div>
+                      <span
+                        className={`text-[11px] font-extrabold ${
+                          dep.status === 'APPROVED'
+                            ? 'text-[#16A34A]'
+                            : dep.status === 'REJECTED'
+                              ? 'text-[#DC2626]'
+                              : 'text-amber-600'
+                        }`}
+                      >
+                        {dep.status}
+                      </span>
+                    </div>
+                  </div>
+                ))
+              ))}
+
+            {overviewListTab === 'withdrawals' &&
+              (withdrawals.length === 0 ? (
+                <div className="bg-white rounded-2xl border border-slate-200/70 p-8 text-center text-xs text-slate-400">
+                  No withdrawal orders found.
+                </div>
+              ) : (
+                withdrawals.map((wd) => (
+                  <div
+                    key={wd.id}
+                    className="bg-white rounded-2xl border border-slate-200/80 p-3.5 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="text-xs font-mono font-bold text-slate-900">{wd.orderNo}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {wd.method.toUpperCase()} · {wd.accountNumber}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400">
+                        {formatLocalTime(wd.createdAt, user.country)}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-sm font-black font-mono text-slate-900">
+                        {formatCurrency(wd.amount, wd.country)}
+                      </div>
+                      <span
+                        className={`text-[11px] font-extrabold ${
+                          wd.status === 'PAID'
+                            ? 'text-[#16A34A]'
+                            : wd.status === 'REJECTED'
+                              ? 'text-[#DC2626]'
+                              : 'text-amber-600'
+                        }`}
+                      >
+                        {wd.status === 'PAID' ? 'Completed' : wd.status}
+                      </span>
+                    </div>
+                  </div>
+                ))
+              ))}
           </div>
         </div>
+      )}
 
-        <div className="flex items-center gap-1.5 bg-slate-100 p-1.5 rounded-2xl shrink-0">
-          <button
-            type="button"
-            onClick={() => setTab('deposit')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
-              tab === 'deposit' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-            }`}
-          >
-            <ArrowDownLeft className="w-3.5 h-3.5" />
-            <span>{t.deposit}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('withdraw')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
-              tab === 'withdraw' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-            }`}
-          >
-            <ArrowUpRight className="w-3.5 h-3.5" />
-            <span>{t.withdraw}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('ledger')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
-              tab === 'ledger' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>Ledger</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Deposit Tab */}
+      {/* ================= DEPOSIT SCREEN (00:14-00:16) ================= */}
       {tab === 'deposit' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="space-y-4">
+          {/* Top Bar */}
+          <div className="flex items-center justify-between bg-white -mx-3 sm:mx-0 sm:rounded-2xl px-4 py-3 border-b sm:border border-slate-200/80">
+            <button
+              type="button"
+              onClick={() => setTab('overview')}
+              className="w-8 h-8 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-800"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <h1 className="text-base font-extrabold text-slate-900">{t.deposit}</h1>
+            <button
+              type="button"
+              onClick={() => historySectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+              className="text-xs font-bold text-slate-600 hover:text-slate-950"
+            >
+              Deposit History
+            </button>
+          </div>
+
+          {/* Golden Balance Banner */}
+          <div
+            className="rounded-2xl p-4 text-white shadow-sm"
+            style={{ background: 'linear-gradient(135deg, #FBBF24 0%, #F59E0B 100%)' }}
+          >
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-white/90">
+              <Wallet className="w-4 h-4" />
+              <span>Balance</span>
+            </div>
+            <div className="mt-1 text-2xl sm:text-3xl font-black font-mono tabular-nums">
+              {formatCurrency(user.balance, user.country)}
+            </div>
+          </div>
+
+          {/* Channel Cards */}
+          <div className="grid grid-cols-3 gap-2.5">
+            {enabledChannels.map((ch) => {
+              const active = activeDepositChannel?.method === ch.method;
+              return (
+                <button
+                  key={ch.method}
+                  type="button"
+                  onClick={() => {
+                    setSelectedDepositMethod(ch.method);
+                    setDepositAmount('');
+                  }}
+                  className={`rounded-2xl p-3 flex flex-col items-center justify-center gap-1.5 border transition-all ${
+                    active
+                      ? 'bg-[#FFF3D6] border-[#F59E0B] text-slate-950 shadow-xs'
+                      : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+                      active ? 'bg-[#F59E0B] text-white' : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {channelIcon(ch.method)}
+                  </span>
+                  <span className="text-xs font-extrabold leading-tight text-center">{ch.label}</span>
+                  {ch.method === 'usdt' && (
+                    <span className="text-[10px] font-bold text-slate-500">TRC-20</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
           <form
             onSubmit={handleDepositSubmit}
-            className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-5"
+            className="bg-white rounded-3xl border border-slate-200/80 p-4 sm:p-5 space-y-4 shadow-xs"
           >
-            <div>
-              <h3 className="text-base font-extrabold text-slate-900">
-                {t.deposit} · {user.country === 'BD' ? 'Bangladesh (৳ BDT)' : 'India (₹ INR)'}
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                USDT Rate: 1 USDT = {formatCurrency(usdtDepRate, user.country)}
-              </p>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-extrabold text-slate-900">
+                {activeDepositChannel?.label} ({activeDepositChannel?.channel})
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-[11px] font-mono font-bold">
+                1 USDT = {formatCurrency(usdtDepRate, user.country)}
+              </span>
             </div>
 
             {depositMsg && (
@@ -629,51 +1001,28 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
               </div>
             )}
 
-            {/* Channel Selector */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-2">Payment Channel</label>
-              <div className="grid grid-cols-3 gap-2.5">
-                {enabledChannels.map((ch) => (
-                  <button
-                    key={ch.method}
-                    type="button"
-                    onClick={() => {
-                      setSelectedDepositMethod(ch.method);
-                      setDepositAmount('');
-                    }}
-                    className={`p-3 rounded-2xl border text-left transition-all ${
-                      activeDepositChannel?.method === ch.method
-                        ? 'border-[#D99B00] bg-amber-50/70 text-slate-900'
-                        : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
-                    }`}
-                  >
-                    <div className="text-xs font-extrabold">{ch.label}</div>
-                    <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                      {ch.method === 'usdt'
-                        ? `${formatUsd(ch.minDeposit)}–${formatUsd(ch.maxDeposit)}`
-                        : `${formatCurrency(ch.minDeposit, user.country)}–${formatCurrency(ch.maxDeposit, user.country)}`}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Owner Deposit Account Box */}
+            {/* Send Money To Box */}
             {activeDepositChannel && (
-              <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-4 flex items-center justify-between gap-3">
+              <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3.5 flex items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="text-xs text-slate-500">
-                    {activeDepositChannel.channel}
-                    {activeDepositChannel.extraInfo ? ` · ${activeDepositChannel.extraInfo}` : ''}
+                  <div className="text-[11px] font-bold text-slate-500 uppercase">
+                    Send Money To ({activeDepositChannel.androidMethod})
                   </div>
-                  <div className="text-sm font-mono font-bold text-slate-900 mt-1 break-all">
+                  <div className="text-sm font-mono font-extrabold text-slate-900 mt-0.5 break-all">
                     {activeDepositChannel.accountNumber}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Range:{' '}
+                    {isDepositUsdt
+                      ? `${formatUsd(activeDepositChannel.minDeposit)} – ${formatUsd(activeDepositChannel.maxDeposit)}`
+                      : `${formatCurrency(activeDepositChannel.minDeposit, user.country)} – ${formatCurrency(activeDepositChannel.maxDeposit, user.country)}`}
+                    {activeDepositChannel.extraInfo ? ` · ${activeDepositChannel.extraInfo}` : ''}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => copyText(activeDepositChannel.accountNumber, 'dep_acc')}
-                  className="px-3 py-2 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-800 flex items-center gap-1.5 shrink-0 hover:bg-slate-50"
+                  className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-800 flex items-center gap-1 shrink-0 hover:bg-slate-50"
                 >
                   {copiedKey === 'dep_acc' ? (
                     <>
@@ -690,101 +1039,150 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
               </div>
             )}
 
-            {/* Amount Input & Dynamic Quick Chips */}
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-semibold text-slate-700">
-                  {isDepositUsdt ? 'Deposit Amount (USD $)' : `Deposit Amount (${user.currency})`}
-                </label>
-                {Number(depositAmount) > 0 && (
-                  <span className="text-xs font-mono font-bold text-emerald-700">
-                    {isDepositUsdt
-                      ? `Credits: ${formatCurrency(Number(depositAmount) * usdtDepRate, user.country)}`
-                      : `≈ ${formatUsd(Number(depositAmount) / (usdtDepRate || 1))}`}
-                  </span>
+            {/* Quick Amount Chip Grid */}
+            <div className="space-y-2.5">
+              <div className="text-xs font-extrabold text-slate-800">
+                {isDepositUsdt ? 'Deposit amount (USD)' : `Deposit amount (${user.currency})`}
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {dynamicDepositChips.map((chip) => {
+                  const active = Number(depositAmount) === chip;
+                  return (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => setDepositAmount(String(chip))}
+                      className={`h-10 rounded-xl border text-xs font-mono font-extrabold transition-all ${
+                        active
+                          ? 'bg-[#FFF3D6] border-[#F59E0B] text-amber-800'
+                          : 'bg-slate-50 border-slate-200/80 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {isDepositUsdt ? formatUsd(chip) : formatCurrency(chip, user.country)}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="relative">
+                <input
+                  type="number"
+                  required
+                  step="any"
+                  min={activeDepositChannel?.minDeposit || 1}
+                  max={activeDepositChannel?.maxDeposit || 9999999}
+                  value={depositAmount}
+                  onChange={(e) => setDepositAmount(e.target.value)}
+                  placeholder={isDepositUsdt ? 'Amount ($3 - $500)' : 'Enter amount'}
+                  className="w-full h-11 px-4 pr-10 rounded-xl border border-slate-200 bg-slate-50/50 text-sm font-mono font-bold text-slate-900 focus:border-[#F59E0B] focus:bg-white focus:outline-none"
+                />
+                {depositAmount && (
+                  <button
+                    type="button"
+                    onClick={() => setDepositAmount('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 )}
               </div>
-              <input
-                type="number"
-                required
-                step="any"
-                min={activeDepositChannel?.minDeposit || 1}
-                max={activeDepositChannel?.maxDeposit || 9999999}
-                value={depositAmount}
-                onChange={(e) => setDepositAmount(e.target.value)}
-                placeholder={isDepositUsdt ? 'Enter USD amount (e.g. 10)' : 'Enter amount'}
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono font-bold text-slate-900 focus:border-[#EAB308] focus:outline-none"
-              />
-              <div className="mt-2.5 flex flex-wrap gap-2">
-                {dynamicDepositChips.map((chip) => (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() => setDepositAmount(String(chip))}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition-colors ${
-                      Number(depositAmount) === chip
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {isDepositUsdt ? formatUsd(chip) : formatCurrency(chip, user.country)}
-                  </button>
-                ))}
-              </div>
+
+              {Number(depositAmount) > 0 && (
+                <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold">
+                  <span className="text-slate-600">
+                    {isDepositUsdt ? `Rate: 1 USDT = ${formatCurrency(usdtDepRate, user.country)}` : 'Approx USD'}
+                  </span>
+                  <span className="font-mono text-[#16A34A]">
+                    {isDepositUsdt
+                      ? `${user.currency} Credit Value: ${formatCurrency(Number(depositAmount) * usdtDepRate, user.country)}`
+                      : `≈ ${formatUsd(Number(depositAmount) / (usdtDepRate || 1))}`}
+                  </span>
+                </div>
+              )}
             </div>
 
-            {/* External TxID */}
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                External Transaction ID (TxID / UTR)
-              </label>
               <input
                 type="text"
-                required
+                required={!isDepositUsdt}
                 value={depositTxId}
                 onChange={(e) => setDepositTxId(e.target.value)}
-                placeholder="Enter payment reference / TxID"
-                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:border-[#EAB308] focus:outline-none"
+                placeholder={isDepositUsdt ? 'TransactionID / TxHash (Optional for screenshot)' : 'TransactionID / TxHash'}
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:border-[#F59E0B] focus:outline-none"
               />
             </div>
 
-            {/* Optional Receipt Upload */}
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Payment Receipt Screenshot (Optional)
-              </label>
-              <label className="flex items-center justify-center gap-2 h-11 px-4 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 hover:bg-slate-100 cursor-pointer text-xs font-semibold text-slate-700">
-                <Upload className="w-4 h-4" />
-                <span>{receiptDataUrl ? 'Receipt attached (Click to replace)' : 'Upload payment screenshot'}</span>
-                <input type="file" accept="image/*" onChange={handleReceiptUpload} className="hidden" />
-              </label>
+              <input
+                type="text"
+                value={depositNote}
+                onChange={(e) => setDepositNote(e.target.value)}
+                placeholder="Sender Account / Proof Note (Optional)"
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm text-slate-900 focus:border-[#F59E0B] focus:outline-none"
+              />
             </div>
+
+            <label className="flex items-center justify-center gap-2 h-11 px-4 rounded-xl border border-dashed border-[#F59E0B] bg-[#FFFBEB] hover:bg-amber-50 cursor-pointer text-xs font-bold text-[#D97706]">
+              <Upload className="w-4 h-4" />
+              <span>{receiptDataUrl ? 'Payment Proof Attached (Click to replace)' : 'Attach Payment Proof Screenshot'}</span>
+              <input type="file" accept="image/*" onChange={handleReceiptUpload} className="hidden" />
+            </label>
 
             <button
               type="submit"
               disabled={depositBusy}
-              className="w-full h-12 rounded-xl font-bold text-sm text-slate-950 shadow-xs hover:brightness-95 disabled:opacity-50"
-              style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
+              className="w-full h-12 rounded-full font-extrabold text-sm text-slate-950 shadow-xs hover:brightness-95 disabled:opacity-50"
+              style={{ background: 'linear-gradient(135deg, #FACC15 0%, #F59E0B 100%)' }}
             >
-              {depositBusy ? 'Submitting...' : 'Submit Deposit Request'}
+              {depositBusy ? 'Submitting...' : t.deposit}
             </button>
           </form>
 
+          {/* Recharge Instructions */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 p-4 space-y-1.5 text-[11px] text-slate-600">
+            <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 mb-1">
+              <Info className="w-3.5 h-3.5 text-[#F59E0B]" />
+              <span>Recharge instructions</span>
+            </div>
+            <p>• Copy the official payment account or USDT TRC-20 address shown above before transferring.</p>
+            <p>• USDT deposits can attach your sender wallet &amp; screenshot for rapid confirmation.</p>
+            <p>• For mobile channels, enter your exact TxID so the Owner can approve immediately.</p>
+          </div>
+
           {/* Deposit History */}
-          <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-5">
-            <h3 className="text-base font-extrabold text-slate-900 mb-4">Deposit History</h3>
-            <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
-              {deposits.length === 0 ? (
-                <p className="text-xs text-slate-400 py-8 text-center">No deposit records found.</p>
+          <div ref={historySectionRef} className="bg-white rounded-3xl border border-slate-200/80 p-4 space-y-3">
+            <h3 className="text-sm font-extrabold text-slate-900">Deposit History</h3>
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              {['ALL', ...enabledChannels.map((c) => c.androidMethod)].map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setDepHistoryMethod(m)}
+                  className={`px-3 py-1 rounded-full text-[11px] font-bold whitespace-nowrap ${
+                    depHistoryMethod === m
+                      ? 'bg-[#FACC15] text-slate-950'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {m === 'ALL' ? 'All' : m}
+                </button>
+              ))}
+            </div>
+            <div className="divide-y divide-slate-100">
+              {filteredDeposits.length === 0 ? (
+                <div className="py-8 text-center">
+                  <div className="text-xs font-bold text-slate-700">No Deposit Orders</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">No records found yet</div>
+                </div>
               ) : (
-                deposits.map((dep) => (
+                filteredDeposits.map((dep) => (
                   <div key={dep.id} className="py-3 flex items-start justify-between gap-3">
                     <div>
                       <div className="text-xs font-mono font-bold text-slate-900">{dep.orderNo}</div>
-                      <div className="text-xs text-slate-500 mt-0.5">
+                      <div className="text-[11px] text-slate-500 mt-0.5">
                         {dep.method.toUpperCase()} · TxID: {dep.txId}
                       </div>
-                      <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                      <div className="text-[10px] font-mono text-slate-400 mt-0.5">
                         {formatLocalTime(dep.createdAt, user.country)}
                       </div>
                     </div>
@@ -792,9 +1190,6 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
                       <div className="text-sm font-extrabold font-mono text-slate-900">
                         {formatCurrency(dep.creditedAmount ?? dep.amount, dep.country)}
                       </div>
-                      {dep.method === 'usdt' && dep.usdAmount ? (
-                        <div className="text-[11px] font-mono text-slate-500">{formatUsd(dep.usdAmount)}</div>
-                      ) : null}
                       <div
                         className={`text-xs font-bold mt-0.5 ${
                           dep.status === 'APPROVED'
@@ -815,41 +1210,33 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
         </div>
       )}
 
-      {/* Withdraw Tab */}
+      {/* ================= WITHDRAW SCREEN (00:17-00:20) ================= */}
       {tab === 'withdraw' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6 space-y-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900">{t.withdraw}</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  USDT Rate: 1 USDT = {formatCurrency(usdtWdRate, user.country)} · Remaining today:{' '}
-                  {Math.max(0, maxDailyWithdrawals - withdrawalsUsedToday)}
-                </p>
-              </div>
-              {(user.turnoverRequired || 0) > 0 && (
-                <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700">
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>Turnover {formatCurrency(user.turnoverRequired, user.country)}</span>
-                </div>
-              )}
-            </div>
+        <div className="space-y-4">
+          {/* Top Bar */}
+          <div className="flex items-center justify-between bg-white -mx-3 sm:mx-0 sm:rounded-2xl px-4 py-3 border-b sm:border border-slate-200/80">
+            <button
+              type="button"
+              onClick={() => setTab('overview')}
+              className="w-8 h-8 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-800"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <h1 className="text-base font-extrabold text-slate-900">{t.withdraw}</h1>
+            <button
+              type="button"
+              onClick={() => historySectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+              className="text-xs font-bold text-slate-600 hover:text-slate-950"
+            >
+              Withdrawal History
+            </button>
+          </div>
 
-            {withdrawMsg && (
-              <div
-                className={`rounded-2xl px-4 py-3 text-xs font-semibold border ${
-                  withdrawMsg.type === 'ok'
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-red-50 border-red-200 text-red-700'
-                }`}
-              >
-                {withdrawMsg.text}
-              </div>
-            )}
-
-            {/* Method Selector */}
-            <div className="grid grid-cols-3 gap-2.5">
-              {enabledChannels.map((ch) => (
+          {/* Method Cards */}
+          <div className="grid grid-cols-3 gap-2.5">
+            {enabledChannels.map((ch) => {
+              const active = activeWithdrawChannel?.method === ch.method;
+              return (
                 <button
                   key={ch.method}
                   type="button"
@@ -857,160 +1244,264 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
                     setSelectedWithdrawMethod(ch.method);
                     setWithdrawAmount('');
                   }}
-                  className={`p-3 rounded-2xl border text-left transition-all ${
-                    activeWithdrawChannel?.method === ch.method
-                      ? 'border-slate-900 bg-slate-900 text-white'
-                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                  className={`rounded-2xl p-3 flex flex-col items-center justify-center gap-1 border transition-all ${
+                    active
+                      ? 'bg-[#FACC15] border-[#EAB308] text-slate-950 shadow-xs'
+                      : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
                   }`}
                 >
-                  <div className="text-xs font-extrabold">{ch.label}</div>
-                  <div
-                    className={`text-[11px] font-mono mt-0.5 ${
-                      activeWithdrawChannel?.method === ch.method ? 'text-slate-300' : 'text-slate-500'
+                  <span
+                    className={`w-8 h-8 rounded-xl flex items-center justify-center ${
+                      active ? 'bg-white/40 text-slate-950' : 'bg-slate-100 text-slate-500'
                     }`}
                   >
-                    {ch.method === 'usdt'
-                      ? `${formatUsd(ch.minWithdraw)}–${formatUsd(ch.maxWithdraw)}`
-                      : `${formatCurrency(ch.minWithdraw, user.country)}–${formatCurrency(ch.maxWithdraw, user.country)}`}
-                  </div>
+                    {channelIcon(ch.method)}
+                  </span>
+                  <span className="text-xs font-extrabold">{ch.label}</span>
+                  <span className="text-[10px] font-semibold opacity-75">
+                    {ch.method === 'usdt' ? 'TRC-20' : `${user.currency} Mobile`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Quota & Holder Notice */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold text-slate-600">Daily Withdraw Quota (12AM-12AM)</span>
+              <span className="font-mono font-black text-slate-900">
+                {withdrawalsUsedToday}/{maxDailyWithdrawals}
+              </span>
+            </div>
+            <div className="rounded-xl bg-[#FFFBEB] border border-amber-200/70 px-3 py-2 flex items-start gap-2 text-[11px] text-amber-900">
+              <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706]" />
+              <div>
+                <div className="font-bold">Wallet Holder: {user.nickname}</div>
+                <div className="text-amber-800/80">Saved payout wallets are bound to your account UID.</div>
+              </div>
+            </div>
+          </div>
+
+          {withdrawMsg && (
+            <div
+              className={`rounded-2xl px-4 py-3 text-xs font-semibold border ${
+                withdrawMsg.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              }`}
+            >
+              {withdrawMsg.text}
+            </div>
+          )}
+
+          {/* Saved Wallets + Add Account */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-extrabold text-slate-900">
+                Saved {activeWithdrawChannel?.label} Wallets
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAddAccountOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 inline-flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Account</span>
+              </button>
+            </div>
+
+            {savedAccountsForMethod.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => setAddAccountOpen(true)}
+                className="w-full py-5 rounded-xl border border-dashed border-slate-300 text-xs font-semibold text-slate-500 hover:bg-slate-50"
+              >
+                No saved {activeWithdrawChannel?.label} account yet. Tap + Add Account.
+              </button>
+            ) : (
+              <div className="space-y-2">
+                {savedAccountsForMethod.map((acc) => (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() => setSelectedAccountId(acc.id)}
+                    className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-2 transition-all ${
+                      selectedAccountId === acc.id
+                        ? 'border-[#F59E0B] bg-[#FFFBEB]'
+                        : 'border-slate-200 bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold text-slate-500 uppercase">
+                        {acc.method} · {acc.accountMeta || user.nickname}
+                      </div>
+                      <div className="text-xs font-mono font-extrabold text-slate-900 break-all mt-0.5">
+                        {acc.accountNumber}
+                      </div>
+                    </div>
+                    {selectedAccountId === acc.id && (
+                      <span className="w-5 h-5 rounded-full bg-[#16A34A] text-white flex items-center justify-center shrink-0">
+                        <Check className="w-3 h-3" />
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Amount Input & Chips + Withdraw Button */}
+          <form
+            onSubmit={handleWithdrawSubmit}
+            className="bg-white rounded-3xl border border-slate-200/80 p-4 space-y-3 shadow-xs"
+          >
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-600">
+                Withdrawable{' '}
+                <strong className="font-mono text-slate-900">
+                  {formatCurrency(user.balance, user.country)}
+                </strong>
+              </span>
+              <span className="font-mono font-bold text-amber-700">
+                Target: {formatCurrency(user.turnoverRequired || 0, user.country)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2">
+              {dynamicWithdrawChips.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  onClick={() => setWithdrawAmount(String(chip))}
+                  className={`h-9 rounded-xl border text-xs font-mono font-bold transition-all ${
+                    Number(withdrawAmount) === chip
+                      ? 'bg-[#FFF3D6] border-[#F59E0B] text-amber-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+                  }`}
+                >
+                  {isWithdrawUsdt ? formatUsd(chip) : formatCurrency(chip, user.country)}
                 </button>
               ))}
             </div>
 
-            {/* Saved Payout Accounts */}
-            <div className="space-y-2.5">
-              <label className="block text-xs font-semibold text-slate-700">Payout Account</label>
-              {savedAccountsForMethod.length > 0 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {savedAccountsForMethod.map((acc) => (
-                    <button
-                      key={acc.id}
-                      type="button"
-                      onClick={() => setSelectedAccountId(acc.id)}
-                      className={`p-3 rounded-xl border text-left transition-all ${
-                        selectedAccountId === acc.id
-                          ? 'border-[#D99B00] bg-amber-50/70'
-                          : 'border-slate-200 bg-slate-50/50 hover:border-slate-300'
-                      }`}
-                    >
-                      <div className="text-xs font-mono font-bold text-slate-900 break-all">
-                        {acc.accountNumber}
-                      </div>
-                      {acc.accountMeta && (
-                        <div className="text-[11px] text-slate-500 mt-0.5">{acc.accountMeta}</div>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <form onSubmit={handleSavePayoutAccount} className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1">
-                <input
-                  type="text"
-                  value={newAccNumber}
-                  onChange={(e) => setNewAccNumber(e.target.value)}
-                  placeholder={
-                    selectedWithdrawMethod === 'bank'
-                      ? 'Bank Account Number'
-                      : selectedWithdrawMethod === 'upi'
-                        ? 'UPI ID (e.g. name@upi)'
-                        : selectedWithdrawMethod === 'usdt'
-                          ? 'USDT TRC-20 Address'
-                          : `${selectedWithdrawMethod.toUpperCase()} Number`
-                  }
-                  className="sm:col-span-5 h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono text-slate-900 focus:border-[#EAB308] focus:outline-none"
-                />
-                <input
-                  type="text"
-                  value={newAccMeta}
-                  onChange={(e) => setNewAccMeta(e.target.value)}
-                  placeholder={selectedWithdrawMethod === 'bank' ? 'IFSC & Bank Name' : 'Note (Optional)'}
-                  className="sm:col-span-4 h-10 px-3 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-[#EAB308] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={addingAccount}
-                  className="sm:col-span-3 h-10 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-bold flex items-center justify-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Save</span>
-                </button>
-              </form>
+            <div className="text-[11px] text-slate-500">
+              Please enter the amount (
+              {activeWithdrawChannel
+                ? isWithdrawUsdt
+                  ? `Min ${formatUsd(activeWithdrawChannel.minWithdraw)} - Max ${formatUsd(activeWithdrawChannel.maxWithdraw)}`
+                  : `Min ${formatCurrency(activeWithdrawChannel.minWithdraw, user.country)} - Max ${formatCurrency(activeWithdrawChannel.maxWithdraw, user.country)}`
+                : ''}
+              )
             </div>
 
-            <form onSubmit={handleWithdrawSubmit} className="space-y-4 pt-2 border-t border-slate-100">
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-semibold text-slate-700">
-                    {isWithdrawUsdt ? 'Withdraw Amount (USD $)' : `Withdraw Amount (${user.currency})`}
-                  </label>
-                  {Number(withdrawAmount) > 0 && (
-                    <span className="text-xs font-mono font-bold text-slate-600">
-                      {isWithdrawUsdt
-                        ? `Debits: ${formatCurrency(Number(withdrawAmount) * usdtWdRate, user.country)}`
-                        : `≈ ${formatUsd(Number(withdrawAmount) / (usdtWdRate || 1))}`}
-                    </span>
-                  )}
-                </div>
-                <input
-                  type="number"
-                  required
-                  step="any"
-                  min={activeWithdrawChannel?.minWithdraw || 1}
-                  max={activeWithdrawChannel?.maxWithdraw || 9999999}
-                  value={withdrawAmount}
-                  onChange={(e) => setWithdrawAmount(e.target.value)}
-                  placeholder={isWithdrawUsdt ? 'Enter USD amount (e.g. 10)' : 'Enter withdrawal amount'}
-                  className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono font-bold text-slate-900 focus:border-[#EAB308] focus:outline-none"
-                />
-              </div>
+            <input
+              type="number"
+              required
+              step="any"
+              min={activeWithdrawChannel?.minWithdraw || 1}
+              max={activeWithdrawChannel?.maxWithdraw || 9999999}
+              value={withdrawAmount}
+              onChange={(e) => setWithdrawAmount(e.target.value)}
+              placeholder={isWithdrawUsdt ? 'Enter USD amount' : 'Enter withdrawal amount'}
+              className="w-full h-11 px-4 rounded-xl border border-slate-200 bg-slate-50/50 text-sm font-mono font-bold text-slate-900 focus:border-[#F59E0B] focus:bg-white focus:outline-none"
+            />
 
-              <button
-                type="submit"
-                disabled={withdrawBusy}
-                className="w-full h-12 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm transition-colors disabled:opacity-50"
-              >
-                {withdrawBusy ? 'Submitting...' : 'Submit Withdrawal Request'}
-              </button>
-            </form>
-          </div>
+            <button
+              type="submit"
+              disabled={withdrawBusy}
+              className="w-full h-11 rounded-full font-extrabold text-sm text-slate-950 shadow-xs hover:brightness-95 disabled:opacity-50"
+              style={{ background: 'linear-gradient(135deg, #FACC15 0%, #F59E0B 100%)' }}
+            >
+              {withdrawBusy ? 'Submitting...' : t.withdraw}
+            </button>
+          </form>
 
           {/* Withdrawal History */}
-          <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-5">
-            <h3 className="text-base font-extrabold text-slate-900 mb-4">Withdrawal History</h3>
-            <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
-              {withdrawals.length === 0 ? (
-                <p className="text-xs text-slate-400 py-8 text-center">No withdrawal records found.</p>
+          <div ref={historySectionRef} className="bg-white rounded-3xl border border-slate-200/80 p-4 space-y-3">
+            <h3 className="text-sm font-extrabold text-slate-900">Withdrawal History</h3>
+            <div className="flex items-center gap-2">
+              {(
+                [
+                  { id: 'ALL', label: 'All' },
+                  { id: 'EWALLET', label: 'E-Wallet' },
+                  { id: 'USDT', label: 'USDT' },
+                ] as const
+              ).map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => setWdHistoryMethod(chip.id)}
+                  className={`px-3.5 py-1 rounded-full text-xs font-bold ${
+                    wdHistoryMethod === chip.id
+                      ? 'bg-[#FACC15] text-slate-950'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="space-y-3">
+              {filteredWithdrawals.length === 0 ? (
+                <p className="text-xs text-slate-400 py-6 text-center">No withdrawal records found.</p>
               ) : (
-                withdrawals.map((wd) => (
-                  <div key={wd.id} className="py-3 flex items-start justify-between gap-3">
-                    <div>
-                      <div className="text-xs font-mono font-bold text-slate-900">{wd.orderNo}</div>
-                      <div className="text-xs text-slate-500 mt-0.5">
-                        {wd.method.toUpperCase()} · {wd.accountNumber}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                        {formatLocalTime(wd.createdAt, user.country)}
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-sm font-extrabold font-mono text-slate-900">
-                        {formatCurrency(wd.amount, wd.country)}
-                      </div>
-                      {wd.method === 'usdt' && wd.usdAmount ? (
-                        <div className="text-[11px] font-mono text-slate-500">{formatUsd(wd.usdAmount)}</div>
-                      ) : null}
-                      <div
-                        className={`text-xs font-bold mt-0.5 ${
+                filteredWithdrawals.map((wd) => (
+                  <div
+                    key={wd.id}
+                    className="rounded-2xl border border-slate-200/80 p-3.5 space-y-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                      <span className="px-2.5 py-0.5 rounded-md bg-[#EF4444] text-white font-bold text-[11px]">
+                        Withdraw
+                      </span>
+                      <span
+                        className={`font-extrabold ${
                           wd.status === 'PAID'
                             ? 'text-[#16A34A]'
                             : wd.status === 'REJECTED'
                               ? 'text-[#DC2626]'
-                              : 'text-amber-600'
+                              : 'text-[#F59E0B]'
                         }`}
                       >
-                        {wd.status}
-                      </div>
+                        {wd.status === 'PAID' ? 'Completed' : wd.status === 'REJECTED' ? 'Rejected' : 'Pending'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Balance</span>
+                      <span className="font-mono font-extrabold text-[#F59E0B]">
+                        {formatCurrency(wd.amount, wd.country)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Type</span>
+                      <span className="font-semibold text-slate-800">{wd.method.toUpperCase()}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Account</span>
+                      <span className="font-mono text-slate-800">{wd.accountNumber}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Time</span>
+                      <span className="font-mono text-slate-600">
+                        {formatLocalTime(wd.createdAt, user.country)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center">
+                      <span className="text-slate-500">Order number</span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(wd.orderNo, wd.id)}
+                        className="font-mono font-bold text-slate-800 inline-flex items-center gap-1"
+                      >
+                        <span>{wd.orderNo}</span>
+                        {copiedKey === wd.id ? (
+                          <Check className="w-3 h-3 text-[#16A34A]" />
+                        ) : (
+                          <Copy className="w-3 h-3 text-slate-400" />
+                        )}
+                      </button>
                     </div>
                   </div>
                 ))
@@ -1020,65 +1511,95 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
         </div>
       )}
 
-      {/* Full Ledger Tab */}
-      {tab === 'ledger' && (
-        <div className="bg-white rounded-3xl border border-slate-200/80 p-5 sm:p-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-            <h3 className="text-base font-extrabold text-slate-900">Transactions Ledger</h3>
-            <div className="flex flex-wrap gap-1.5">
-              {[
-                { id: 'all', label: 'All' },
-                { id: 'deposit', label: 'Deposits' },
-                { id: 'withdraw', label: 'Withdrawals' },
-                { id: 'bet', label: 'Trades' },
-                { id: 'win', label: 'Wins' },
-                { id: 'daily_reward', label: 'Rewards' },
-                { id: 'commission', label: 'Commissions' },
-              ].map((f) => (
+      {/* ================= ADD WITHDRAWAL ACCOUNT MODAL (00:19-00:20) ================= */}
+      {addAccountOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSavePayoutAccount}
+            className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-900">Add Withdrawal Account</h3>
+              <button
+                type="button"
+                onClick={() => setAddAccountOpen(false)}
+                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
+              {enabledChannels.map((ch) => (
                 <button
-                  key={f.id}
+                  key={ch.method}
                   type="button"
-                  onClick={() => setLedgerFilter(f.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-                    ledgerFilter === f.id
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  onClick={() => setSelectedWithdrawMethod(ch.method)}
+                  className={`py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                    selectedWithdrawMethod === ch.method
+                      ? 'bg-white text-slate-950 shadow-2xs'
+                      : 'text-slate-500'
                   }`}
                 >
-                  {f.label}
+                  {ch.label}
                 </button>
               ))}
             </div>
-          </div>
 
-          <div className="divide-y divide-slate-100">
-            {filteredLedger.length === 0 ? (
-              <p className="text-xs text-slate-400 py-8 text-center">No ledger entries yet.</p>
-            ) : (
-              filteredLedger.map((tx) => (
-                <div key={tx.id} className="py-3 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-xs font-bold text-slate-900">{tx.title}</div>
-                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                      {formatLocalTime(tx.createdAt, user.country)}
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div
-                      className={`text-sm font-extrabold font-mono tabular-nums ${
-                        tx.amount >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
-                      }`}
-                    >
-                      {tx.amount >= 0 ? `+${formatCurrency(tx.amount, tx.country)}` : formatCurrency(tx.amount, tx.country)}
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-400">
-                      Bal {formatCurrency(tx.balanceAfter, tx.country)}
-                    </div>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5 flex items-center gap-2 text-xs text-slate-600">
+              <Lock className="w-4 h-4 text-slate-400 shrink-0" />
+              <div>
+                <div className="text-[10px] text-slate-400">Account Holder Full Name</div>
+                <div className="font-bold text-slate-800">{user.nickname}</div>
+              </div>
+            </div>
+
+            <div>
+              <input
+                type="text"
+                required
+                value={newAccNumber}
+                onChange={(e) => setNewAccNumber(e.target.value)}
+                placeholder={
+                  selectedWithdrawMethod === 'usdt'
+                    ? 'USDT (TRC-20) Wallet Address'
+                    : selectedWithdrawMethod === 'bank'
+                      ? 'Bank Account Number'
+                      : selectedWithdrawMethod === 'upi'
+                        ? 'UPI ID (e.g. name@upi)'
+                        : `${selectedWithdrawMethod.toUpperCase()} Account Number`
+                }
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:border-[#F59E0B] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <input
+                type="text"
+                value={newAccMeta}
+                onChange={(e) => setNewAccMeta(e.target.value)}
+                placeholder={selectedWithdrawMethod === 'bank' ? 'IFSC & Bank Name' : 'Account Note (Optional)'}
+                className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm text-slate-900 focus:border-[#F59E0B] focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setAddAccountOpen(false)}
+                className="h-11 rounded-full border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={addingAccount}
+                className="h-11 rounded-full bg-[#FACC15] hover:brightness-95 text-slate-950 text-xs font-extrabold disabled:opacity-50"
+              >
+                {addingAccount ? 'Saving...' : 'Save'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

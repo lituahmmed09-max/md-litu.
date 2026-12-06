@@ -8,7 +8,7 @@ import {
   serverTimestamp,
   where,
 } from 'firebase/firestore';
-import { Check, Copy, Search, Share2, Users, X } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, Copy, Gift, Link2, Search, Sparkles, Users, X } from 'lucide-react';
 import { auth, db } from '../lib/firebase';
 import { formatCurrency, formatLocalTime, round2 } from '../lib/constants';
 import { normalizeWalletDoc } from '../lib/androidSync';
@@ -25,9 +25,15 @@ interface PromotionScreenProps {
   user: UserProfile;
   language: LanguageCode;
   promotions: PromotionItem[];
+  onBack?: () => void;
 }
 
-export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language, promotions }) => {
+export const PromotionScreen: React.FC<PromotionScreenProps> = ({
+  user,
+  language,
+  promotions,
+  onBack,
+}) => {
   const t = getTranslations(language);
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
   const [commissions, setCommissions] = useState<CommissionRecord[]>([]);
@@ -35,6 +41,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
   const [uidSearch, setUidSearch] = useState('');
   const [selectedRefUser, setSelectedRefUser] = useState<ReferralRecord | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [promoDetail, setPromoDetail] = useState<{ title: string; subtitle: string } | null>(null);
 
   const claimingRef = useRef<Set<string>>(new Set());
 
@@ -139,10 +146,54 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
     );
   }, [referrals, uidSearch]);
 
-  const activePromotions = useMemo(
-    () => promotions.filter((p) => p.active && (p.country === 'ALL' || p.country === user.country)),
-    [promotions, user.country]
-  );
+  const activePromotions = useMemo(() => {
+    const fromDb = promotions.filter(
+      (p) => p.active && (p.country === 'ALL' || p.country === user.country)
+    );
+    if (fromDb.length > 0) return fromDb;
+    return [
+      {
+        id: 'default_att',
+        title: 'Attendance Bonus',
+        subtitle: 'Active 7-day member reward',
+        country: 'ALL' as const,
+        active: true,
+        createdAt: '',
+      },
+      {
+        id: 'default_checkin',
+        title: 'Daily Check-In Streak',
+        subtitle: 'Claim progressive rewards every day',
+        country: 'ALL' as const,
+        active: true,
+        createdAt: '',
+      },
+      {
+        id: 'default_invite',
+        title: 'Invite Friends Agency',
+        subtitle: 'Share your code for multi-tier referral commissions',
+        country: 'ALL' as const,
+        active: true,
+        createdAt: '',
+      },
+      {
+        id: 'default_jackpot',
+        title: 'Super Jackpot Challenge',
+        subtitle: 'Hit consecutive number predictions',
+        country: 'ALL' as const,
+        active: true,
+        createdAt: '',
+      },
+      {
+        id: 'default_rebate',
+        title: 'Wingo Betting Rebate',
+        subtitle: '0.5% rebate on trading volume',
+        country: 'ALL' as const,
+        active: true,
+        createdAt: '',
+      },
+    ];
+  }, [promotions, user.country]);
 
   const copyText = async (val: string, key: string) => {
     try {
@@ -155,124 +206,183 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
   };
 
   return (
-    <div className="space-y-5">
-      {/* Agency Overview */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+    <div className="space-y-4">
+      {/* Golden Header Bar */}
+      <div
+        className="-mx-3 sm:mx-0 sm:rounded-3xl px-4 py-3.5 text-slate-950 shadow-xs flex items-center gap-3"
+        style={{ background: 'linear-gradient(135deg, #FACC15 0%, #F59E0B 100%)' }}
+      >
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="w-8 h-8 rounded-full bg-white/30 hover:bg-white/50 flex items-center justify-center"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+        )}
+        <h1 className="text-lg font-extrabold font-display">Promotion &amp; Agency</h1>
+      </div>
+
+      {/* Hero Invite Friends Card */}
+      <div className="bg-white rounded-3xl border border-slate-200/80 p-4 sm:p-5 space-y-4 shadow-xs">
+        {/* Stylized Gift Banner */}
         <div
-          className="lg:col-span-7 rounded-3xl p-6 text-slate-950 border border-amber-300/60"
-          style={{ background: 'linear-gradient(135deg, #FEF08A 0%, #FACC15 55%, #EAB308 100%)' }}
+          className="h-32 rounded-2xl flex items-center justify-center relative overflow-hidden"
+          style={{
+            background: 'linear-gradient(135deg, #ECFDF5 0%, #FFFBEB 50%, #EFF6FF 100%)',
+          }}
         >
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="text-xs font-bold text-slate-900/75">Agency & Partner Program</div>
-              <h2 className="text-xl font-extrabold font-display mt-0.5">Invite & Earn Multi-Tier Rebates</h2>
+          <div className="w-18 h-18 rounded-3xl bg-gradient-to-br from-[#FACC15] to-[#F59E0B] text-white flex items-center justify-center shadow-md">
+            <Gift className="w-9 h-9" />
+          </div>
+          <Sparkles className="w-5 h-5 text-[#10B981] absolute top-4 left-8" />
+          <Sparkles className="w-4 h-4 text-[#F59E0B] absolute bottom-5 right-10" />
+        </div>
+
+        <div>
+          <h2 className="text-base font-extrabold text-slate-900">Invite Friends</h2>
+          <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+            Share your unique RWIN code. All referral commissions are computed securely from verified
+            member activity.
+          </p>
+        </div>
+
+        {/* Referral Code + Copy + Link */}
+        <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[10px] font-semibold text-slate-500">Your Referral Code</div>
+            <div className="text-base font-mono font-black text-slate-900 tracking-wide">
+              {user.inviteCode}
             </div>
-            <Share2 className="w-6 h-6 text-slate-900/70" />
           </div>
 
-          <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="bg-white/90 rounded-2xl p-3.5 flex items-center justify-between gap-2">
-              <div>
-                <div className="text-[11px] font-semibold text-slate-500">My Invite Code</div>
-                <div className="text-base font-mono font-extrabold text-slate-900">{user.inviteCode}</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText(user.inviteCode, 'code')}
-                className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold flex items-center gap-1"
-              >
-                {copiedKey === 'code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedKey === 'code' ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
-
-            <div className="bg-white/90 rounded-2xl p-3.5 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold text-slate-500">Invite Link</div>
-                <div className="text-xs font-mono font-semibold text-slate-800 truncate">{inviteUrl}</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText(inviteUrl, 'link')}
-                className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold flex items-center gap-1 shrink-0"
-              >
-                {copiedKey === 'link' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedKey === 'link' ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => copyText(user.inviteCode, 'code')}
+              className="px-3 py-1.5 rounded-full border border-slate-200 bg-white hover:bg-slate-100 text-xs font-bold text-slate-800 inline-flex items-center gap-1"
+            >
+              {copiedKey === 'code' ? <Check className="w-3.5 h-3.5 text-[#16A34A]" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedKey === 'code' ? 'Copied' : 'Copy'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => copyText(inviteUrl, 'link')}
+              className="px-3 py-1.5 rounded-full bg-[#FACC15] hover:brightness-95 text-xs font-extrabold text-slate-950 inline-flex items-center gap-1"
+            >
+              {copiedKey === 'link' ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+              <span>{copiedKey === 'link' ? 'Copied' : 'Link'}</span>
+            </button>
           </div>
         </div>
 
-        {/* Clickable Direct Refer + Commission KPIs */}
-        <div className="lg:col-span-5 grid grid-cols-2 gap-3.5">
+        {/* 3 KPI Stat Cards */}
+        <div className="grid grid-cols-3 gap-2.5">
           <button
             type="button"
             onClick={() => setDirectModalOpen(true)}
-            className="bg-white rounded-3xl border border-slate-200/80 p-5 text-left hover:border-[#EAB308] transition-all flex flex-col justify-between"
+            className="rounded-2xl bg-slate-50 border border-slate-200/70 p-3 text-center hover:border-amber-300 transition-colors"
           >
-            <div className="w-10 h-10 rounded-2xl bg-amber-50 text-[#CA8A04] flex items-center justify-center">
-              <Users className="w-5 h-5" />
-            </div>
-            <div className="mt-4">
-              <div className="text-xs font-semibold text-slate-500">{t.directRefer}</div>
-              <div className="text-2xl font-extrabold font-mono text-slate-900 mt-0.5">
-                {referrals.length}
-              </div>
-              <div className="text-[11px] font-semibold text-[#CA8A04] mt-1">Tap to search by UID</div>
+            <div className="text-lg font-black font-mono text-[#D97706]">{referrals.length}</div>
+            <div className="text-[11px] font-semibold text-slate-500 mt-0.5 leading-tight">
+              Direct Referrals
             </div>
           </button>
 
-          <div className="bg-white rounded-3xl border border-slate-200/80 p-5 flex flex-col justify-between">
-            <div>
-              <div className="text-xs font-semibold text-slate-500">{t.totalCommission}</div>
-              <div className="text-2xl font-extrabold font-mono text-[#16A34A] mt-1">
-                {formatCurrency(totalCommission, user.country)}
-              </div>
+          <button
+            type="button"
+            onClick={() => setDirectModalOpen(true)}
+            className="rounded-2xl bg-slate-50 border border-slate-200/70 p-3 text-center hover:border-amber-300 transition-colors"
+          >
+            <div className="text-lg font-black font-mono text-slate-900">{referrals.length}</div>
+            <div className="text-[11px] font-semibold text-slate-500 mt-0.5 leading-tight">
+              Team Size
             </div>
-            <div className="text-xs text-slate-500 pt-3 border-t border-slate-100">
-              {t.teamSize}: <strong className="font-mono text-slate-900">{referrals.length}</strong>
+          </button>
+
+          <div className="rounded-2xl bg-slate-50 border border-slate-200/70 p-3 text-center">
+            <div className="text-base font-black font-mono text-[#16A34A] truncate">
+              {formatCurrency(totalCommission, user.country)}
+            </div>
+            <div className="text-[11px] font-semibold text-slate-500 mt-0.5 leading-tight">
+              Commissions
             </div>
           </div>
         </div>
       </div>
 
-      {/* Active Promotions */}
-      {activePromotions.length > 0 && (
-        <div className="bg-white rounded-3xl border border-slate-200/80 p-5">
-          <h3 className="text-base font-extrabold text-slate-900 mb-3">Active Promotions</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {activePromotions.map((p) => (
-              <div key={p.id} className="rounded-2xl bg-slate-50 border border-slate-100 p-4">
-                <div className="text-sm font-bold text-slate-900">{p.title}</div>
-                <p className="text-xs text-slate-600 mt-1">{p.subtitle}</p>
-              </div>
-            ))}
+      {/* Invitation Binding Status */}
+      <div className="bg-white rounded-3xl border border-slate-200/80 p-4 space-y-2.5 shadow-xs">
+        <div className="text-xs font-extrabold text-slate-900">Have an Invitation Code?</div>
+        {user.referredByCode ? (
+          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs font-semibold text-emerald-800 flex items-center justify-between">
+            <span>Bound to Sponsor Code</span>
+            <span className="font-mono font-extrabold">{user.referredByCode}</span>
           </div>
+        ) : (
+          <p className="text-xs text-slate-500">
+            Invitation codes are bound during registration. Share your own code{' '}
+            <strong className="font-mono text-slate-800">{user.inviteCode}</strong> above to build
+            your team.
+          </p>
+        )}
+      </div>
+
+      {/* Active Promotions */}
+      <div className="space-y-2">
+        <h3 className="text-sm font-extrabold text-slate-900">Active Promotions</h3>
+        <div className="bg-white rounded-3xl border border-slate-200/80 divide-y divide-slate-100 overflow-hidden shadow-xs">
+          {activePromotions.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => setPromoDetail({ title: p.title, subtitle: p.subtitle })}
+              className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50/70 transition-colors"
+            >
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-extrabold text-slate-900">{p.title}</div>
+                <div className="text-[11px] text-slate-500 mt-0.5 truncate">{p.subtitle}</div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+            </button>
+          ))}
         </div>
-      )}
+      </div>
 
       {/* Commission History */}
-      <div className="bg-white rounded-3xl border border-slate-200/80 p-5">
-        <h3 className="text-base font-extrabold text-slate-900 mb-4">{t.commissionHistory}</h3>
-        <div className="divide-y divide-slate-100">
+      <div className="space-y-2">
+        <h3 className="text-sm font-extrabold text-slate-900">{t.commissionHistory}</h3>
+        <div className="bg-white rounded-3xl border border-slate-200/80 p-4 shadow-xs">
           {commissions.length === 0 ? (
-            <p className="text-xs text-slate-400 py-8 text-center">No referral commissions recorded yet.</p>
-          ) : (
-            commissions.map((c) => (
-              <div key={c.id} className="py-3 flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-xs font-bold text-slate-900">
-                    Tier {c.tier} Rebate · UID {c.referredNumericUid}
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                    {formatLocalTime(c.createdAt, user.country)} · Trade {formatCurrency(c.betAmount, c.country)}
-                  </div>
-                </div>
-                <div className="text-sm font-extrabold font-mono text-[#16A34A]">
-                  +{formatCurrency(c.amount, c.country)}
-                </div>
+            <div className="py-8 text-center space-y-1.5">
+              <div className="w-10 h-10 mx-auto rounded-2xl bg-amber-50 text-[#D97706] flex items-center justify-center">
+                <Users className="w-5 h-5" />
               </div>
-            ))
+              <div className="text-xs font-extrabold text-slate-800">No Commissions Yet</div>
+              <p className="text-[11px] text-slate-400 max-w-xs mx-auto">
+                Verified referral rewards and agency commissions will appear here.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {commissions.map((c) => (
+                <div key={c.id} className="py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">
+                      Tier {c.tier} Rebate · UID {c.referredNumericUid}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                      {formatLocalTime(c.createdAt, user.country)} · Trade{' '}
+                      {formatCurrency(c.betAmount, c.country)}
+                    </div>
+                  </div>
+                  <div className="text-sm font-extrabold font-mono text-[#16A34A]">
+                    +{formatCurrency(c.amount, c.country)}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </div>
@@ -302,7 +412,7 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
                 value={uidSearch}
                 onChange={(e) => setUidSearch(e.target.value)}
                 placeholder="Search by numeric UID or name..."
-                className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm text-slate-900 focus:border-[#EAB308] focus:outline-none"
+                className="w-full h-11 pl-10 pr-4 rounded-xl border border-slate-200 text-sm text-slate-900 focus:border-[#F59E0B] focus:outline-none"
               />
             </div>
 
@@ -350,6 +460,32 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({ user, language
                 ))
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Promotion Detail Modal */}
+      {promoDetail && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-sm w-full bg-white rounded-3xl border border-slate-200 p-5 shadow-xl space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-900">{promoDetail.title}</h3>
+              <button
+                type="button"
+                onClick={() => setPromoDetail(null)}
+                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">{promoDetail.subtitle}</p>
+            <button
+              type="button"
+              onClick={() => setPromoDetail(null)}
+              className="w-full h-10 rounded-full bg-[#FACC15] text-slate-950 text-xs font-extrabold"
+            >
+              Got It
+            </button>
           </div>
         </div>
       )}

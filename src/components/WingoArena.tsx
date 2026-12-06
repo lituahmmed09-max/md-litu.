@@ -8,7 +8,8 @@ import {
   serverTimestamp,
   where,
 } from 'firebase/firestore';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Copy, Lock, Minus, Plus, Trophy, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Copy, Lock, Megaphone, Minus, Plus, RefreshCw, Trophy, Wallet, X } from 'lucide-react';
+import { WingoChipBall, WingoResultDigit, WingoSmallBall } from './WingoBall';
 import { auth, db } from '../lib/firebase';
 import { formatCurrency, getTimezone, normalizeUserProfile, round2, VIP_THRESHOLDS } from '../lib/constants';
 import {
@@ -45,6 +46,8 @@ interface WingoArenaProps {
   language: LanguageCode;
   activeInterval: WingoInterval;
   onChangeInterval: (interval: WingoInterval) => void;
+  onBack?: () => void;
+  onOpenWalletMode?: (mode: 'deposit' | 'withdraw') => void;
 }
 
 const STAKE_CHIPS = [1, 10, 100, 1000];
@@ -104,6 +107,8 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   language,
   activeInterval,
   onChangeInterval,
+  onBack,
+  onOpenWalletMode,
 }) => {
   const t = getTranslations(language);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -116,6 +121,9 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
   const [expandedBetId, setExpandedBetId] = useState<string | null>(null);
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
   const [presaleRulesOpen, setPresaleRulesOpen] = useState(false);
+  const [howToPlayOpen, setHowToPlayOpen] = useState(false);
+  const [announcementOpen, setAnnouncementOpen] = useState(false);
+  const [refreshingBal, setRefreshingBal] = useState(false);
 
   // Trade slip state
   const [slipOpen, setSlipOpen] = useState(false);
@@ -728,10 +736,98 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
     }
   };
 
+  const announcementText =
+    language === 'BN'
+      ? globalConfig.announcementBn || globalConfig.announcement
+      : language === 'HI'
+        ? globalConfig.announcementHi || globalConfig.announcement
+        : globalConfig.announcement;
+
+  const totalGamePages = Math.max(1, Math.ceil(gameHistoryRows.length / 10));
+
   return (
-    <div className="space-y-5">
-      {/* Interval Switcher */}
-      <div className="grid grid-cols-4 gap-2 bg-white p-1.5 rounded-2xl border border-slate-200/80 shadow-xs">
+    <div className="space-y-4">
+      {/* Android Golden Top Header + Wallet Balance Card */}
+      <div
+        className="-mx-3 sm:mx-0 sm:rounded-3xl px-4 pt-3 pb-4 shadow-sm space-y-3"
+        style={{ background: 'linear-gradient(180deg, #FACC15 0%, #F59E0B 100%)' }}
+      >
+        <div className="flex items-center justify-between">
+          {onBack ? (
+            <button
+              type="button"
+              onClick={onBack}
+              className="w-8 h-8 rounded-full bg-white/30 hover:bg-white/45 flex items-center justify-center text-slate-950 transition-colors"
+              aria-label="Back to Home"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          ) : (
+            <div className="w-8" />
+          )}
+          <span className="text-lg font-black font-display tracking-tight text-slate-950">RWIN</span>
+          <div className="w-8" />
+        </div>
+
+        {/* White Wallet Balance Card */}
+        <div className="bg-white rounded-2xl p-4 shadow-sm">
+          <div className="flex flex-col items-center text-center">
+            <div className="flex items-center gap-2">
+              <span className="text-2xl font-black font-mono tabular-nums text-slate-900">
+                {formatCurrency2(user.balance, user.country)}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setRefreshingBal(true);
+                  window.setTimeout(() => setRefreshingBal(false), 500);
+                }}
+                className="text-slate-500 hover:text-slate-900 transition-colors"
+                aria-label="Refresh balance"
+              >
+                <RefreshCw className={`w-4 h-4 ${refreshingBal ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+            <div className="mt-0.5 flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <Wallet className="w-3.5 h-3.5 text-[#F59E0B]" />
+              <span>Wallet balance</span>
+            </div>
+          </div>
+
+          <div className="mt-3.5 grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => onOpenWalletMode?.('withdraw')}
+              className="h-10 rounded-full bg-[#EF4444] hover:bg-[#DC2626] text-white font-extrabold text-sm shadow-xs transition-all active:scale-[0.98]"
+            >
+              {t.withdraw}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenWalletMode?.('deposit')}
+              className="h-10 rounded-full bg-[#16A34A] hover:bg-[#15803D] text-white font-extrabold text-sm shadow-xs transition-all active:scale-[0.98]"
+            >
+              {t.deposit}
+            </button>
+          </div>
+        </div>
+
+        {/* Announcement Strip */}
+        <div className="bg-white rounded-full px-3 py-1.5 flex items-center gap-2 shadow-2xs">
+          <Megaphone className="w-4 h-4 text-[#F59E0B] shrink-0" />
+          <p className="text-xs font-medium text-slate-700 truncate flex-1">{announcementText}</p>
+          <button
+            type="button"
+            onClick={() => setAnnouncementOpen(true)}
+            className="px-3 py-1 rounded-full bg-[#F59E0B] hover:bg-[#D97706] text-white text-[11px] font-bold shrink-0"
+          >
+            Detail
+          </button>
+        </div>
+      </div>
+
+      {/* 4-Interval Horizontal Selector Bar */}
+      <div className="grid grid-cols-4 gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-200/80 shadow-xs">
         {WINGO_GAMES.map((m) => {
           const active = activeInterval === m.interval;
           return (
@@ -743,61 +839,78 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 setGameHistoryPage(1);
                 setMyHistoryPage(1);
               }}
-              className={`py-2.5 px-2 rounded-xl text-center transition-all ${
+              className={`py-2 px-1.5 rounded-xl flex flex-col items-center justify-center gap-1 transition-all ${
                 active
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  ? 'text-white shadow-xs'
+                  : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900'
               }`}
+              style={
+                active
+                  ? { background: 'linear-gradient(180deg, #FB923C 0%, #F59E0B 100%)' }
+                  : undefined
+              }
             >
-              <div className="text-xs font-bold whitespace-nowrap">{m.label}</div>
-              <div className={`text-[11px] font-mono ${active ? 'text-[#FACC15]' : 'text-slate-400'}`}>
-                {m.shortLabel}
-              </div>
+              <span
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${
+                  active ? 'bg-white/25 text-white' : 'bg-slate-100 text-slate-400'
+                }`}
+              >
+                <Clock className="w-4 h-4" />
+              </span>
+              <span className="text-[11px] font-bold leading-tight text-center whitespace-nowrap">
+                {m.label.replace('WinGo', 'Wingo')}
+              </span>
             </button>
           );
         })}
       </div>
 
-      {/* Period & Synchronized Countdown Banner */}
+      {/* Golden Split Period & Countdown Ticket Card */}
       <div
-        className="rounded-3xl p-5 sm:p-6 text-slate-950 shadow-sm border border-amber-300/60"
-        style={{ background: 'linear-gradient(135deg, #FEF08A 0%, #FACC15 45%, #EAB308 100%)' }}
+        className="relative rounded-2xl p-4 text-slate-950 shadow-sm overflow-hidden"
+        style={{ background: 'linear-gradient(135deg, #FACC15 0%, #F59E0B 100%)' }}
       >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="text-xs font-bold text-slate-900/75 flex items-center gap-1.5">
-              <Clock className="w-3.5 h-3.5" />
-              <span>
-                {activeSpec.label} · {t.period}
-              </span>
-            </div>
-            <div className="mt-1 text-xl sm:text-2xl font-extrabold font-mono tabular-nums tracking-tight text-slate-950">
-              {periodInfo.periodId}
-            </div>
-            <div className="mt-2 flex items-center gap-1.5 text-xs font-semibold text-slate-900/80">
-              <span>Wallet:</span>
-              <span className="font-mono tabular-nums font-bold text-slate-950">
-                {formatCurrency(user.balance, user.country)}
-              </span>
+        {/* Ticket center notches */}
+        <span className="hidden sm:block absolute left-1/2 -top-2.5 -translate-x-1/2 w-5 h-5 rounded-full bg-[#F4F5F7]" />
+        <span className="hidden sm:block absolute left-1/2 -bottom-2.5 -translate-x-1/2 w-5 h-5 rounded-full bg-[#F4F5F7]" />
+
+        <div className="grid grid-cols-12 items-center gap-2">
+          {/* Left Half */}
+          <div className="col-span-6 pr-2 sm:border-r sm:border-dashed sm:border-amber-900/25 space-y-2">
+            <button
+              type="button"
+              onClick={() => setHowToPlayOpen(true)}
+              className="px-3 py-1 rounded-full border border-slate-900/35 bg-white/30 hover:bg-white/50 text-[11px] font-bold text-slate-950 inline-flex items-center gap-1 transition-colors"
+            >
+              <BookOpen className="w-3 h-3" />
+              <span>How to play</span>
+            </button>
+            <div className="text-xs font-extrabold text-slate-950">{slipMarketTitle}</div>
+            <div className="text-[11px] font-mono font-bold text-slate-900/80 tabular-nums truncate">
+              {activeSpec.shortLabel} · #{periodInfo.periodId.slice(-6)}
             </div>
           </div>
 
-          <div className="flex flex-col sm:items-end">
-            <span className="text-xs font-bold text-slate-900/75">{t.timeRemaining}</span>
-            <div className="mt-1.5 flex items-center gap-1.5 font-mono tabular-nums">
-              <span className="w-10 h-12 rounded-xl bg-slate-950 text-white text-xl font-bold flex items-center justify-center">
+          {/* Right Half */}
+          <div className="col-span-6 pl-2 flex flex-col items-end text-right">
+            <span className="text-[11px] font-bold text-slate-900/80">{t.timeRemaining}</span>
+            <div className="mt-1.5 flex items-center gap-1 font-mono tabular-nums">
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
                 {mm[0]}
               </span>
-              <span className="w-10 h-12 rounded-xl bg-slate-950 text-white text-xl font-bold flex items-center justify-center">
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
                 {mm[1]}
               </span>
-              <span className="text-2xl font-extrabold text-slate-950 px-0.5">:</span>
-              <span className="w-10 h-12 rounded-xl bg-slate-950 text-white text-xl font-bold flex items-center justify-center">
+              <span className="text-lg font-black text-slate-950">:</span>
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
                 {ss[0]}
               </span>
-              <span className="w-10 h-12 rounded-xl bg-slate-950 text-white text-xl font-bold flex items-center justify-center">
+              <span className="w-7 h-9 sm:w-8 sm:h-10 rounded-lg bg-slate-950 text-white text-lg font-extrabold flex items-center justify-center shadow-2xs">
                 {ss[1]}
               </span>
+            </div>
+            <div className="mt-1.5 text-[11px] sm:text-xs font-mono font-extrabold text-slate-950 tabular-nums">
+              {periodInfo.periodId}
             </div>
           </div>
         </div>
@@ -818,66 +931,60 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
       {/* Main Trading Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left: Trade Controls */}
-        <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-5 relative overflow-hidden">
+        <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200/80 p-4 sm:p-5 relative overflow-hidden shadow-xs">
           {isBettingLocked && (
             <div className="absolute inset-0 z-20 bg-white/85 backdrop-blur-xs flex flex-col items-center justify-center p-4 text-center">
-              <div className="w-14 h-14 rounded-2xl bg-slate-900 text-[#FACC15] flex items-center justify-center mb-3 shadow-sm">
-                <Lock className="w-6 h-6" />
+              <div className="w-16 h-16 rounded-2xl bg-slate-900 text-[#FACC15] flex items-center justify-center mb-3 shadow-sm">
+                <Lock className="w-7 h-7" />
               </div>
-              <div className="text-3xl font-extrabold font-mono tabular-nums text-slate-900">
+              <div className="text-4xl font-black font-mono tabular-nums text-slate-900">
                 00:0{periodInfo.remainingSec}
               </div>
-              <p className="text-xs font-semibold text-slate-600 mt-1">{t.betLocked}</p>
+              <p className="text-xs font-bold text-slate-600 mt-1">{t.betLocked}</p>
             </div>
           )}
 
-          {/* Color Buttons (clean, no 2x / 4.5x labels) */}
+          {/* Color Buttons */}
           <div className="grid grid-cols-3 gap-2.5">
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'GREEN')}
-              className="h-12 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-bold text-sm shadow-xs transition-all active:scale-[0.98]"
+              className="h-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
             >
-              {t.green}
+              GREEN
             </button>
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'VIOLET')}
-              className="h-12 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-bold text-sm shadow-xs transition-all active:scale-[0.98]"
+              className="h-11 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
             >
-              {t.violet}
+              VIOLET
             </button>
             <button
               type="button"
               onClick={() => openSlip('COLOR', 'RED')}
-              className="h-12 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold text-sm shadow-xs transition-all active:scale-[0.98]"
+              className="h-11 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-extrabold text-sm tracking-wide shadow-xs transition-all active:scale-[0.98]"
             >
-              {t.red}
+              RED
             </button>
           </div>
 
-          {/* 0 - 9 Number Grid (clean spheres, no 9x label below) */}
-          <div className="mt-4 grid grid-cols-5 gap-2.5 bg-slate-50/90 p-3.5 rounded-2xl border border-slate-100">
+          {/* 0 - 9 Number Grid with 3D Casino-Chip Balls */}
+          <div className="mt-3.5 grid grid-cols-5 gap-2 bg-[#F4F5F7] p-3 rounded-2xl border border-slate-200/70">
             {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
               <button
                 key={num}
                 type="button"
                 onClick={() => openSlip('NUMBER', String(num))}
-                className="flex flex-col items-center justify-center py-2 rounded-xl hover:bg-white transition-all active:scale-95"
+                className="flex flex-col items-center justify-center py-1 rounded-xl hover:bg-white/80 transition-all active:scale-95"
               >
-                <span
-                  className={`w-11 h-11 rounded-full font-display font-extrabold text-lg flex items-center justify-center shadow-xs ${numberBallClass(
-                    num
-                  )}`}
-                >
-                  {num}
-                </span>
+                <WingoChipBall number={num} size="lg" />
               </button>
             ))}
           </div>
 
           {/* Quick Random & Multiplier Bar */}
-          <div className="mt-4 grid grid-cols-[1.4fr_repeat(6,1fr)] gap-1 sm:flex sm:items-center sm:gap-1.5">
+          <div className="mt-3.5 grid grid-cols-[1.45fr_repeat(6,1fr)] gap-1 sm:flex sm:items-center sm:gap-1.5">
             <button
               type="button"
               onClick={handleRandomBet}
@@ -909,22 +1016,22 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
             <button
               type="button"
               onClick={() => openSlip('SIZE', 'BIG')}
-              className="h-12 bg-[#FB923C] hover:bg-[#F97316] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
+              className="h-11 bg-[#FB923C] hover:bg-[#F97316] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
             >
-              {t.big}
+              Big
             </button>
             <button
               type="button"
               onClick={() => openSlip('SIZE', 'SMALL')}
-              className="h-12 bg-[#60A5FA] hover:bg-[#3B82F6] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
+              className="h-11 bg-[#3B82F6] hover:bg-[#2563EB] text-white font-extrabold text-sm tracking-wide transition-all active:scale-[0.99]"
             >
-              {t.small}
+              Small
             </button>
           </div>
         </div>
 
         {/* Right: History & Chart */}
-        <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 overflow-hidden">
+        <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200/80 overflow-hidden shadow-xs">
           <div className="grid grid-cols-3 bg-slate-50/70 p-2 gap-2">
             {(['game', 'chart', 'my'] as const).map((tabKey) => (
               <button
@@ -948,7 +1055,7 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                 <div className="overflow-x-auto rounded-2xl border border-slate-100">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="bg-[#D99B00] text-white text-xs font-bold">
+                      <tr className="bg-[#EAB308] text-white text-xs font-bold">
                         <th className="py-3 px-3 sm:px-3.5">{t.period}</th>
                         <th className="py-3 px-2 sm:px-3 text-center">Number</th>
                         <th className="py-3 px-2 sm:px-3 text-center">Big Small</th>
@@ -960,22 +1067,16 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                         .slice((gameHistoryPage - 1) * 10, gameHistoryPage * 10)
                         .map((row) => (
                           <tr key={row.id} className="hover:bg-slate-50/70">
-                            <td className="py-3 px-3 sm:px-3.5 font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-slate-700">
+                            <td className="py-2.5 px-3 sm:px-3.5 font-mono tabular-nums text-[11px] sm:text-xs font-semibold text-slate-700">
                               {row.periodId}
                             </td>
-                            <td className="py-3 px-2 sm:px-3 text-center">
-                              <span
-                                className={`inline-flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold font-mono ${numberBallClass(
-                                  row.number
-                                )}`}
-                              >
-                                {row.number}
-                              </span>
+                            <td className="py-2.5 px-2 sm:px-3 text-center">
+                              <WingoResultDigit number={row.number} size="md" />
                             </td>
-                            <td className="py-3 px-2 sm:px-3 text-center text-xs font-bold text-slate-800">
-                              {row.size === 'BIG' ? t.big : t.small}
+                            <td className="py-2.5 px-2 sm:px-3 text-center text-xs font-bold text-slate-800">
+                              {row.size === 'BIG' ? 'Big' : 'Small'}
                             </td>
-                            <td className="py-3 px-3 sm:px-3.5 text-right">
+                            <td className="py-2.5 px-3 sm:px-3.5 text-right">
                               <div className="inline-flex items-center justify-end gap-1.5">
                                 {row.colors.map((c) => (
                                   <span
@@ -992,28 +1093,24 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                   </table>
                 </div>
 
-                <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
+                <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-center gap-6">
                   <button
                     type="button"
                     disabled={gameHistoryPage <= 1}
                     onClick={() => setGameHistoryPage((p) => Math.max(1, p - 1))}
-                    className="h-9 w-9 rounded-xl border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                    className="h-9 w-9 rounded-xl bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700 disabled:opacity-40"
                     aria-label="Previous page"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
-                  <span className="text-xs font-mono tabular-nums text-slate-600">
-                    Page {gameHistoryPage} / {Math.max(1, Math.ceil(gameHistoryRows.length / 10))}
+                  <span className="text-xs font-mono font-bold tabular-nums text-slate-600">
+                    {gameHistoryPage}/{totalGamePages}
                   </span>
                   <button
                     type="button"
-                    disabled={gameHistoryPage >= Math.max(1, Math.ceil(gameHistoryRows.length / 10))}
-                    onClick={() =>
-                      setGameHistoryPage((p) =>
-                        Math.min(Math.max(1, Math.ceil(gameHistoryRows.length / 10)), p + 1)
-                      )
-                    }
-                    className="h-9 w-9 rounded-xl border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                    disabled={gameHistoryPage >= totalGamePages}
+                    onClick={() => setGameHistoryPage((p) => Math.min(totalGamePages, p + 1))}
+                    className="h-9 w-9 rounded-xl bg-[#FACC15] hover:brightness-95 flex items-center justify-center text-slate-950 disabled:opacity-40"
                     aria-label="Next page"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -1047,32 +1144,20 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
                             row.size === 'BIG' ? 'text-[#FB923C]' : 'text-[#3B82F6]'
                           }`}
                         >
-                          {row.size === 'BIG' ? t.big : t.small}
+                          {row.size === 'BIG' ? 'Big' : 'Small'}
                         </span>
                       </div>
                       <div className="grid grid-cols-10 gap-1 sm:flex sm:items-center sm:gap-1">
-                        {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => {
-                          const hit = row.number === n;
-                          return (
-                            <span
-                              key={n}
-                              className={`w-6 h-6 mx-auto rounded-full text-[11px] font-mono flex items-center justify-center ${
-                                hit
-                                  ? `${numberBallClass(n)} font-bold shadow-xs`
-                                  : 'text-slate-300 bg-white border border-slate-100'
-                              }`}
-                            >
-                              {n}
-                            </span>
-                          );
-                        })}
+                        {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
+                          <WingoSmallBall key={n} number={n} active={row.number === n} />
+                        ))}
                       </div>
                       <span
                         className={`hidden sm:inline-block text-xs font-bold w-12 text-right shrink-0 ${
                           row.size === 'BIG' ? 'text-[#FB923C]' : 'text-[#3B82F6]'
                         }`}
                       >
-                        {row.size === 'BIG' ? t.big : t.small}
+                        {row.size === 'BIG' ? 'Big' : 'Small'}
                       </span>
                     </div>
                   );
@@ -1630,6 +1715,62 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
               className="mt-5 w-full h-11 rounded-xl bg-slate-900 text-white text-sm font-bold hover:bg-slate-800 transition-colors"
             >
               Continue Trading
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* How To Play Modal */}
+      {howToPlayOpen && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-900">How to play WinGo</h3>
+              <button
+                type="button"
+                onClick={() => setHowToPlayOpen(false)}
+                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-xs text-slate-600 space-y-2 leading-relaxed">
+              <p>1. Choose your interval (30sec, 1Min, 3Min, or 5Min). Each round closes trading 5 seconds before settlement.</p>
+              <p>2. Select a color (Green: 1,3,7,9; Red: 2,4,6,8; Violet: 0,5), Big (5–9) / Small (0–4), or an exact Number (0–9).</p>
+              <p>3. Pick your stake &amp; quantity, confirm, and receive automatic winnings when the countdown hits 00:00.</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setHowToPlayOpen(false)}
+              className="w-full h-10 rounded-xl bg-[#FACC15] text-slate-950 text-xs font-extrabold"
+            >
+              Got It
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Announcement Detail Modal */}
+      {announcementOpen && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-900">Platform Announcement</h3>
+              <button
+                type="button"
+                onClick={() => setAnnouncementOpen(false)}
+                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-700 leading-relaxed">{announcementText}</p>
+            <button
+              type="button"
+              onClick={() => setAnnouncementOpen(false)}
+              className="w-full h-10 rounded-xl bg-slate-900 text-white text-xs font-bold"
+            >
+              Close
             </button>
           </div>
         </div>

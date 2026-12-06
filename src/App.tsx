@@ -9,14 +9,19 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  Activity,
   Award,
+  Bell,
+  Gift,
   Globe,
   Home,
+  Megaphone,
   Shield,
   TrendingUp,
   User,
   Users,
   Wallet,
+  X,
 } from 'lucide-react';
 import { auth, db } from './lib/firebase';
 import {
@@ -43,6 +48,7 @@ import { getSecondaryLanguageForCountry, getTranslations } from './lib/i18n';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthScreen } from './components/AuthScreen';
 import { HomeDashboard } from './components/HomeDashboard';
+import { ActivityAnalytics } from './components/ActivityAnalytics';
 import { WingoArena } from './components/WingoArena';
 import { WalletCenter } from './components/WalletCenter';
 import { RewardsAndVip } from './components/RewardsAndVip';
@@ -62,7 +68,7 @@ import type {
   WinningFeedDoc,
 } from './types/rwin';
 
-type AppTab = 'home' | 'wingo' | 'wallet' | 'rewards' | 'promo' | 'account';
+type AppTab = 'home' | 'activity' | 'wingo' | 'wallet' | 'rewards' | 'promo' | 'account';
 
 function RwinWorkspace() {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -80,9 +86,11 @@ function RwinWorkspace() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [wingoInterval, setWingoInterval] = useState<WingoInterval>('30s');
-  const [walletMode, setWalletMode] = useState<'deposit' | 'withdraw' | 'ledger'>('deposit');
+  const [walletMode, setWalletMode] = useState<'overview' | 'deposit' | 'withdraw' | 'ledger'>('overview');
   const [rewardsPanel, setRewardsPanel] = useState<'daily' | 'vault' | 'gift'>('daily');
+  const [activitySubTab, setActivitySubTab] = useState<'game' | 'bets' | 'ledger' | 'stats'>('game');
   const [accountView, setAccountView] = useState<'overview' | 'support'>('overview');
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [ownerMode, setOwnerMode] = useState(false);
 
   const [language, setLanguage] = useState<LanguageCode>('EN');
@@ -364,20 +372,29 @@ function RwinWorkspace() {
   const effectiveLang: LanguageCode = language === 'EN' ? 'EN' : secondaryLang.code;
   const t = getTranslations(effectiveLang);
 
-  const navItems: { id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  const sym = userProfile.country === 'IN' ? '₹' : '৳';
+  const desktopNavItems: { id: AppTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'home', label: t.home, icon: Home },
+    { id: 'activity', label: 'Activity', icon: Activity },
     { id: 'wingo', label: t.wingo, icon: TrendingUp },
     { id: 'wallet', label: t.wallet, icon: Wallet },
-    { id: 'rewards', label: 'VIP', icon: Award },
-    { id: 'promo', label: t.promo, icon: Users },
+    { id: 'rewards', label: `Get ${sym}1,000`, icon: Award },
+    { id: 'promo', label: 'Promotion', icon: Users },
     { id: 'account', label: t.account, icon: User },
   ];
 
+  const announcementText =
+    effectiveLang === 'BN'
+      ? globalConfig.announcementBn || globalConfig.announcement
+      : effectiveLang === 'HI'
+        ? globalConfig.announcementHi || globalConfig.announcement
+        : globalConfig.announcement;
+
   return (
-    <div className="min-h-screen bg-[#F6F7FB] pb-20 lg:pb-10">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+    <div className="min-h-screen bg-[#F4F5F7] pb-24 lg:pb-10">
+      {/* Desktop Top Bar (Mobile uses exact Android-native per-screen headers) */}
+      <header className="hidden lg:block sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
+        <div className="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between gap-4">
           <button
             type="button"
             onClick={() => setActiveTab('home')}
@@ -387,23 +404,27 @@ function RwinWorkspace() {
               src={BRAND_LOGO_URL}
               alt="RWIN"
               referrerPolicy="no-referrer"
-              className="w-8 h-8 rounded-lg object-cover border border-slate-200"
+              className="w-8 h-8 rounded-full object-cover border border-[#FACC15]"
             />
-            <span className="text-lg font-extrabold font-display tracking-tight text-slate-900 whitespace-nowrap">
+            <span className="text-lg font-black font-display tracking-tight text-slate-900 whitespace-nowrap">
               {appConfig.platformName || 'RWIN'}
             </span>
           </button>
 
           {/* Desktop Navigation */}
-          <nav className="hidden lg:flex items-center gap-6 text-sm font-semibold text-slate-600">
-            {navItems.map((item) => (
+          <nav className="flex items-center gap-5 text-sm font-semibold text-slate-600">
+            {desktopNavItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => {
+                  if (item.id === 'wallet') setWalletMode('overview');
+                  if (item.id === 'account') setAccountView('overview');
+                  setActiveTab(item.id);
+                }}
                 className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
                   activeTab === item.id
-                    ? 'text-slate-950 font-bold border-b-2 border-[#EAB308]'
+                    ? 'text-slate-950 font-bold border-b-2 border-[#F59E0B]'
                     : 'hover:text-slate-900'
                 }`}
               >
@@ -414,12 +435,22 @@ function RwinWorkspace() {
 
           {/* Right Action Controls */}
           <div className="flex items-center gap-2 shrink-0">
-            <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 text-xs font-mono font-bold text-slate-900">
+            <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 text-xs font-mono font-bold text-slate-900">
               <span>{formatCurrency(userProfile.balance, userProfile.country)}</span>
             </div>
 
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen(true)}
+              className="relative w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center"
+              aria-label="Notifications"
+            >
+              <Bell className="w-4 h-4" />
+              <span className="absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-[#EF4444]" />
+            </button>
+
             <div className="flex items-center bg-slate-100 rounded-lg p-0.5 text-xs font-bold">
-              <Globe className="w-3.5 h-3.5 text-slate-500 mx-1.5 hidden sm:block" />
+              <Globe className="w-3.5 h-3.5 text-slate-500 mx-1.5" />
               <button
                 type="button"
                 onClick={() => handleChangeLanguage('EN')}
@@ -448,7 +479,7 @@ function RwinWorkspace() {
                 style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
               >
                 <Shield className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{t.ownerPanel}</span>
+                <span>{t.ownerPanel}</span>
               </button>
             )}
           </div>
@@ -456,7 +487,7 @@ function RwinWorkspace() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-5">
+      <main className="max-w-5xl mx-auto px-3 sm:px-6 pt-2 lg:pt-5">
         {activeTab === 'home' && (
           <HomeDashboard
             user={userProfile}
@@ -464,7 +495,11 @@ function RwinWorkspace() {
             language={effectiveLang}
             winningFeedItems={winningFeedItems}
             leaderboardItems={leaderboardItems}
-            onNavigateTab={(tab) => setActiveTab(tab)}
+            onNavigateTab={(tab) => {
+              if (tab === 'wallet') setWalletMode('overview');
+              if (tab === 'account') setAccountView('overview');
+              setActiveTab(tab);
+            }}
             onOpenWingoMarket={(interval) => {
               setWingoInterval(interval);
               setActiveTab('wingo');
@@ -477,10 +512,25 @@ function RwinWorkspace() {
               setRewardsPanel(panel);
               setActiveTab('rewards');
             }}
+            onOpenActivitySubTab={(sub) => {
+              setActivitySubTab(sub);
+              setActiveTab('activity');
+            }}
+            onOpenNotifications={() => setNotificationsOpen(true)}
+            onOpenOwnerConsole={() => setOwnerMode(true)}
             onOpenSupport={() => {
               setAccountView('support');
               setActiveTab('account');
             }}
+          />
+        )}
+
+        {activeTab === 'activity' && (
+          <ActivityAnalytics
+            user={userProfile}
+            language={effectiveLang}
+            initialSubTab={activitySubTab}
+            onBack={() => setActiveTab('home')}
           />
         )}
 
@@ -491,6 +541,11 @@ function RwinWorkspace() {
             language={effectiveLang}
             activeInterval={wingoInterval}
             onChangeInterval={setWingoInterval}
+            onBack={() => setActiveTab('home')}
+            onOpenWalletMode={(mode) => {
+              setWalletMode(mode);
+              setActiveTab('wallet');
+            }}
           />
         )}
 
@@ -501,6 +556,11 @@ function RwinWorkspace() {
             appConfig={appConfig}
             language={effectiveLang}
             initialMode={walletMode}
+            onBack={() => setActiveTab('home')}
+            onOpenVault={() => {
+              setRewardsPanel('vault');
+              setActiveTab('rewards');
+            }}
           />
         )}
 
@@ -510,49 +570,169 @@ function RwinWorkspace() {
             countryConfig={activeCountryConfig}
             language={effectiveLang}
             focusPanel={rewardsPanel}
+            onBack={() => setActiveTab('home')}
           />
         )}
 
         {activeTab === 'promo' && (
-          <PromotionScreen user={userProfile} language={effectiveLang} promotions={promotions} />
+          <PromotionScreen
+            user={userProfile}
+            language={effectiveLang}
+            promotions={promotions}
+            onBack={() => setActiveTab('home')}
+          />
         )}
 
         {activeTab === 'account' && (
           <AccountAndSettings
             user={userProfile}
             language={effectiveLang}
+            announcementText={announcementText}
             onChangeLanguage={handleChangeLanguage}
             onOpenOwnerConsole={() => setOwnerMode(true)}
+            onOpenWalletMode={(mode) => {
+              setWalletMode(mode);
+              setActiveTab('wallet');
+            }}
+            onOpenRewardsPanel={(panel) => {
+              setRewardsPanel(panel);
+              setActiveTab('rewards');
+            }}
+            onOpenActivitySubTab={(sub) => {
+              setActivitySubTab(sub);
+              setActiveTab('activity');
+            }}
+            onOpenNotifications={() => setNotificationsOpen(true)}
             initialView={accountView}
           />
         )}
       </main>
 
-      {/* Mobile Bottom Navigation */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200">
-        <div className="grid grid-cols-6 h-14 items-center">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  if (item.id === 'account') setAccountView('overview');
-                  setActiveTab(item.id);
-                }}
-                className={`flex flex-col items-center justify-center gap-0.5 h-full transition-colors ${
-                  active ? 'text-[#CA8A04] font-bold' : 'text-slate-500'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-                <span className="text-[10px] leading-none truncate max-w-[54px]">{item.label}</span>
-              </button>
-            );
-          })}
+      {/* Mobile 5-Tab Bottom Navigation with Center Raised Gold Coin CTA */}
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]">
+        <div className="grid grid-cols-5 h-15 items-center px-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className={`flex flex-col items-center justify-center gap-0.5 h-full transition-colors ${
+              activeTab === 'home' ? 'text-[#F59E0B] font-extrabold' : 'text-slate-500 font-semibold'
+            }`}
+          >
+            <Home className="w-5 h-5" />
+            <span className="text-[10px] leading-none">{t.home}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActivitySubTab('game');
+              setActiveTab('activity');
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 h-full transition-colors ${
+              activeTab === 'activity' ? 'text-[#F59E0B] font-extrabold' : 'text-slate-500 font-semibold'
+            }`}
+          >
+            <Activity className="w-5 h-5" />
+            <span className="text-[10px] leading-none">Activity</span>
+          </button>
+
+          {/* Center Raised Gold Coin CTA */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('rewards')}
+            className="flex flex-col items-center justify-end pb-1.5 h-full relative"
+          >
+            <span
+              className={`-mt-6 w-12 h-12 rounded-full flex items-center justify-center border-4 border-white shadow-md transition-transform active:scale-95 ${
+                activeTab === 'rewards' ? 'ring-2 ring-[#F59E0B]' : ''
+              }`}
+              style={{ background: 'linear-gradient(135deg, #FDE047 0%, #F59E0B 100%)' }}
+            >
+              <Gift className="w-5 h-5 text-slate-950" />
+            </span>
+            <span
+              className={`text-[10px] font-extrabold leading-none mt-1 whitespace-nowrap ${
+                activeTab === 'rewards' ? 'text-[#D97706]' : 'text-slate-700'
+              }`}
+            >
+              Get {sym}1,000
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('promo')}
+            className={`flex flex-col items-center justify-center gap-0.5 h-full transition-colors ${
+              activeTab === 'promo' ? 'text-[#F59E0B] font-extrabold' : 'text-slate-500 font-semibold'
+            }`}
+          >
+            <Users className="w-5 h-5" />
+            <span className="text-[10px] leading-none">Promotion</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAccountView('overview');
+              setActiveTab('account');
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 h-full transition-colors ${
+              activeTab === 'account' ? 'text-[#F59E0B] font-extrabold' : 'text-slate-500 font-semibold'
+            }`}
+          >
+            <User className="w-5 h-5" />
+            <span className="text-[10px] leading-none">{t.account}</span>
+          </button>
         </div>
       </nav>
+
+      {/* Notifications Drawer / Modal */}
+      {notificationsOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="w-8 h-8 rounded-xl bg-amber-100 text-[#D97706] flex items-center justify-center">
+                  <Bell className="w-4 h-4" />
+                </span>
+                <h3 className="text-base font-extrabold text-slate-900">Notifications</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNotificationsOpen(false)}
+                className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="rounded-2xl bg-[#FFFBEB] border border-amber-200 p-3.5 space-y-1">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-900">
+                  <Megaphone className="w-3.5 h-3.5 text-[#D97706]" />
+                  <span>Latest Platform Notice</span>
+                </div>
+                <p className="text-xs text-slate-700 leading-relaxed">{announcementText}</p>
+              </div>
+              <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3.5 text-xs text-slate-600">
+                <div className="font-bold text-slate-800">Account Status: Active</div>
+                <div className="mt-0.5">
+                  UID {userProfile.numericUid} · VIP {userProfile.vipLevel} · Safe Vault{' '}
+                  {formatCurrency(userProfile.vaultBalance || 0, userProfile.country)}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen(false)}
+              className="w-full h-10 rounded-full bg-[#FACC15] text-slate-950 text-xs font-extrabold"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
