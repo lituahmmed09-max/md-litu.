@@ -4,14 +4,9 @@ import {
   browserSessionPersistence,
   createUserWithEmailAndPassword,
   deleteUser,
-  GoogleAuthProvider,
-  isSignInWithEmailLink,
   sendPasswordResetEmail,
-  sendSignInLinkToEmail,
   setPersistence,
   signInWithEmailAndPassword,
-  signInWithEmailLink,
-  signInWithPopup,
   signOut,
 } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
@@ -50,7 +45,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
 
   // Login state
   const [loginEmail, setLoginEmail] = useState(() => localStorage.getItem('rwin_remember_email') || '');
-  const [loginEmailEdited, setLoginEmailEdited] = useState(false);
   const [loginPassword, setLoginPassword] = useState('');
   const [rememberPassword, setRememberPassword] = useState(
     () => localStorage.getItem('rwin_remember_flag') !== 'false'
@@ -67,8 +61,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
   const [showRegConfirm, setShowRegConfirm] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
-  const [googleBusy, setGoogleBusy] = useState(false);
-  const [linkBusy, setLinkBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
@@ -209,62 +201,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
     return { createdNumericUid, createdDisplayName };
   };
 
-  // Handle Firebase Passwordless Email Link completion with strict Gmail match
-  useEffect(() => {
-    if (!isSignInWithEmailLink(auth, window.location.href)) return;
-    const savedExpected = normalizeEmail(localStorage.getItem('rwin_email_link_for'));
-    const typedHint = normalizeEmail(loginEmail);
-    const expectedEmail = savedExpected || typedHint;
-    if (!expectedEmail || !expectedEmail.includes('@')) {
-      setErrorMsg('Enter the exact Gmail address you requested the sign-in link for, then open the link again.');
-      return;
-    }
-
-    let cancelled = false;
-    void (async () => {
-      setSubmitting(true);
-      setErrorMsg('');
-      try {
-        clearExplicitSignOut();
-        setPendingExpectedEmail(expectedEmail);
-        await setPersistence(auth, rememberPassword ? browserLocalPersistence : browserSessionPersistence);
-        const cred = await signInWithEmailLink(auth, expectedEmail, window.location.href);
-        const actualEmail = normalizeEmail(cred.user.email);
-        if (!actualEmail || actualEmail !== expectedEmail) {
-          const msg = `Account mismatch: signed in as ${actualEmail || 'unknown'}, expected ${expectedEmail}. Signed out instead of opening a different account.`;
-          markExplicitSignOut();
-          clearPendingExpectedEmail();
-          setPendingAuthError(msg);
-          await signOut(auth);
-          if (!cancelled) setErrorMsg(msg);
-          return;
-        }
-        clearPendingExpectedEmail();
-        localStorage.removeItem('rwin_email_link_for');
-        localStorage.setItem('rwin_remember_email', actualEmail);
-        window.history.replaceState({}, document.title, window.location.pathname);
-        onAuthComplete();
-        void bootstrapUserAndWalletIfMissing(cred.user.uid, actualEmail, {
-          displayNameHint: cred.user.displayName || '',
-          photoUrlHint: cred.user.photoURL || '',
-        }).catch((e) => console.warn('Email link profile sync skipped:', e));
-      } catch (err) {
-        markExplicitSignOut();
-        clearPendingExpectedEmail();
-        if (!cancelled) {
-          setErrorMsg(err instanceof Error ? err.message : 'Unable to complete email link sign-in.');
-        }
-      } finally {
-        if (!cancelled) setSubmitting(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const handleResetPassword = async () => {
     setErrorMsg('');
     setInfoMsg('');
@@ -290,131 +226,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
       }
     } finally {
       setResetBusy(false);
-    }
-  };
-
-  const handleSendPasswordlessLink = async () => {
-    setErrorMsg('');
-    setInfoMsg('');
-    const email = normalizeEmail(loginEmail);
-    if (!email || !email.includes('@')) {
-      setErrorMsg('Enter your Gmail address above first to receive a sign-in link.');
-      return;
-    }
-    setLinkBusy(true);
-    try {
-      await sendSignInLinkToEmail(auth, email, {
-        url: `${window.location.origin}${window.location.pathname}`,
-        handleCodeInApp: true,
-      });
-      localStorage.setItem('rwin_email_link_for', email);
-      setInfoMsg(`One-tap sign-in link sent to ${email}. Open the link in your Gmail to log in.`);
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/operation-not-allowed') {
-        setErrorMsg('Email link sign-in is disabled in Firebase Console. Use Google Sign-In or Password.');
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to send sign-in link.');
-      }
-    } finally {
-      setLinkBusy(false);
-    }
-  };
-
-  const handleGoogleSignIn = async () => {
-    setErrorMsg('');
-    setInfoMsg('');
-    const typedExpected = normalizeEmail(
-      mode === 'register' ? regEmail : loginEmailEdited ? loginEmail : ''
-    );
-    if (typedExpected && !typedExpected.includes('@')) {
-      setErrorMsg('Please enter a valid Gmail address or clear the field before using Google Sign-In.');
-      return;
-    }
-
-    setGoogleBusy(true);
-    try {
-      clearExplicitSignOut();
-      setPendingExpectedEmail(typedExpected);
-      await setPersistence(auth, rememberPassword ? browserLocalPersistence : browserSessionPersistence);
-
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({
-        prompt: 'select_account',
-        ...(typedExpected ? { login_hint: typedExpected } : {}),
-      });
-
-      const cred = await signInWithPopup(auth, provider);
-      const actualEmail = normalizeEmail(cred.user.email);
-
-      if (!actualEmail) {
-        const msg = 'Google account did not return a verified email address. Signed out for safety.';
-        markExplicitSignOut();
-        clearPendingExpectedEmail();
-        setPendingAuthError(msg);
-        await signOut(auth);
-        setErrorMsg(msg);
-        return;
-      }
-
-      if (typedExpected && actualEmail !== typedExpected) {
-        const msg = `Gmail mismatch: Google signed in with ${actualEmail}, but you entered ${typedExpected}. Signed out instead of opening a different account.`;
-        markExplicitSignOut();
-        clearPendingExpectedEmail();
-        setPendingAuthError(msg);
-        await signOut(auth);
-        setErrorMsg(msg);
-        return;
-      }
-
-      clearPendingExpectedEmail();
-      if (rememberPassword) {
-        localStorage.setItem('rwin_remember_email', actualEmail);
-        localStorage.setItem('rwin_remember_flag', 'true');
-      }
-
-      // Check invite code only if Register mode AND user doc does not already exist
-      let referrerUid: string | undefined;
-      const cleanedInvite = inviteCode.trim().toUpperCase();
-      const existingUserSnap = await getDoc(doc(db, 'users', cred.user.uid));
-      if (!existingUserSnap.exists() && cleanedInvite) {
-        try {
-          const refCodeSnap = await getDoc(doc(db, 'referralCodes', cleanedInvite));
-          if (refCodeSnap.exists() && refCodeSnap.data()?.active !== false && refCodeSnap.data()?.ownerUid) {
-            referrerUid = String(refCodeSnap.data()?.ownerUid || '');
-          } else {
-            const legacySnap = await getDoc(doc(db, 'inviteCodes', cleanedInvite));
-            if (legacySnap.exists() && legacySnap.data()?.active !== false && legacySnap.data()?.ownerUid) {
-              referrerUid = String(legacySnap.data()?.ownerUid || '');
-            }
-          }
-        } catch {
-          // Non-fatal for Google Sign-In
-        }
-      }
-
-      onAuthComplete();
-      void bootstrapUserAndWalletIfMissing(cred.user.uid, actualEmail, {
-        displayNameHint: cred.user.displayName || '',
-        photoUrlHint: cred.user.photoURL || '',
-        referrerUid,
-      }).catch((bgErr) => console.warn('Background Google sync skipped:', bgErr));
-    } catch (err: unknown) {
-      clearPendingExpectedEmail();
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setErrorMsg('Google Sign-In popup was closed before completing.');
-      } else if (code === 'auth/account-exists-with-different-credential') {
-        setErrorMsg(
-          'This Gmail already exists with Email/Password. Log in with your password and link Google in Account -> Settings.'
-        );
-      } else if (code === 'auth/operation-not-allowed') {
-        setErrorMsg('Google Sign-In is not enabled in Firebase Authentication settings.');
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to sign in with Google.');
-      }
-    } finally {
-      setGoogleBusy(false);
     }
   };
 
@@ -478,7 +289,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
         code === 'auth/user-not-found'
       ) {
         setErrorMsg(
-          'Invalid Gmail or password. If you created your account in the Android app with Google, tap "Continue with Google" below or "Forgot / Set Password?".'
+          'Invalid Gmail or password. If you created your account in the Android app with Google, tap "Forgot / Set Password?" above to set a password for this Gmail.'
         );
       } else if (code === 'auth/too-many-requests') {
         setErrorMsg('Too many login attempts. Please wait a few minutes or use "Forgot / Set Password?" below.');
@@ -636,7 +447,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
       clearPendingExpectedEmail();
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/email-already-in-use') {
-        setErrorMsg('This Gmail is already registered. Please log in or tap "Continue with Google" instead.');
+        setErrorMsg('This Gmail is already registered. Please switch to Log in or use "Forgot / Set Password?".');
       } else if (code === 'auth/operation-not-allowed') {
         setErrorMsg(
           'Email/Password Sign-In is disabled in Firebase Console. Enable Authentication -> Sign-in method -> Email/Password.'
@@ -757,10 +568,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
                       type="email"
                       required
                       value={loginEmail}
-                      onChange={(e) => {
-                        setLoginEmail(e.target.value);
-                        setLoginEmailEdited(true);
-                      }}
+                      onChange={(e) => setLoginEmail(e.target.value)}
                       placeholder={t.gmailPlaceholder}
                       className="w-full h-12 pl-10 pr-4 rounded-xl border border-slate-200 bg-slate-50/50 text-sm text-slate-900 focus:bg-white focus:border-[#EAB308] focus:outline-none transition-colors"
                     />
@@ -813,53 +621,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
 
                 <button
                   type="submit"
-                  disabled={submitting || googleBusy}
+                  disabled={submitting}
                   className="w-full h-12 mt-2 rounded-xl font-bold text-sm text-slate-950 shadow-sm hover:brightness-95 active:scale-[0.99] transition-all disabled:opacity-60"
                   style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
                 >
                   {submitting ? 'Signing in...' : t.login}
-                </button>
-
-                <div className="relative py-1 flex items-center justify-center">
-                  <span className="h-px bg-slate-200 flex-1" />
-                  <span className="px-3 text-[11px] font-semibold text-slate-400 uppercase">or</span>
-                  <span className="h-px bg-slate-200 flex-1" />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={googleBusy || submitting}
-                  onClick={handleGoogleSignIn}
-                  className="w-full h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60"
-                >
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
-                    />
-                  </svg>
-                  <span>{googleBusy ? 'Connecting Google...' : 'Continue with Google (Syncs Android UID)'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={linkBusy || submitting || googleBusy}
-                  onClick={handleSendPasswordlessLink}
-                  className="w-full py-1.5 text-[11px] font-semibold text-slate-500 hover:text-slate-900 underline-offset-2 hover:underline disabled:opacity-50"
-                >
-                  {linkBusy ? 'Sending sign-in link...' : 'Send passwordless sign-in link to Gmail'}
                 </button>
               </form>
             ) : (
@@ -984,38 +750,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ initialRefCode = '', onA
 
                 <button
                   type="submit"
-                  disabled={submitting || googleBusy}
+                  disabled={submitting}
                   className="w-full h-12 mt-2 rounded-xl font-bold text-sm text-slate-950 shadow-sm hover:brightness-95 active:scale-[0.99] transition-all disabled:opacity-60"
                   style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
                 >
                   {submitting ? 'Creating account...' : t.register}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={googleBusy || submitting}
-                  onClick={handleGoogleSignIn}
-                  className="w-full h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60"
-                >
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
-                    />
-                  </svg>
-                  <span>{googleBusy ? 'Connecting Google...' : 'Sign up / Continue with Google'}</span>
                 </button>
               </form>
             )}

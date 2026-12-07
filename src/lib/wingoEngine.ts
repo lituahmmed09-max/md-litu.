@@ -369,20 +369,33 @@ export function analyzeWingoMarketTrend(
       periodId: targetPeriodId,
       predictedSize: sizeResultForNumber(num),
       predictedNumber: num,
-      confidence: 65,
+      confidence: 66,
       reason: 'Baseline Trend',
     };
   }
 
   let bigCount = 0;
   let smallCount = 0;
+  let recentBig = 0;
+  let recentSmall = 0;
+  let redRecent = 0;
+  let greenRecent = 0;
   const digitFreq = new Array<number>(10).fill(0);
   const digitLastSeen = new Array<number>(10).fill(windowSlice.length + 1);
 
   windowSlice.forEach((item, idx) => {
     const n = Math.max(0, Math.min(9, Math.trunc(item.winningNumber)));
-    if (n >= 5) bigCount += 1;
-    else smallCount += 1;
+    if (n >= 5) {
+      bigCount += 1;
+      if (idx < 8) recentBig += 1;
+    } else {
+      smallCount += 1;
+      if (idx < 8) recentSmall += 1;
+    }
+    if (idx < 6) {
+      if (n % 2 === 1) greenRecent += 1;
+      else redRecent += 1;
+    }
     digitFreq[n] += 1;
     if (digitLastSeen[n] > idx) {
       digitLastSeen[n] = idx;
@@ -397,43 +410,76 @@ export function analyzeWingoMarketTrend(
     else break;
   }
 
+  const recentSig = windowSlice
+    .slice(0, 4)
+    .map((x) => String(x.winningNumber))
+    .join('');
+  const roundDigest = sha256Bytes(`SIGNAL_V2|${targetPeriodId}|${recentSig}`);
+
   let predictedSize: WingoSize;
   let reason: string;
   let confidence: number;
 
+  const s0 = windowSlice[0]?.sizeResult;
+  const s1 = windowSlice[1]?.sizeResult;
+  const s2 = windowSlice[2]?.sizeResult;
+  const s3 = windowSlice[3]?.sizeResult;
+
   if (streak >= 3) {
     predictedSize = latestSize === 'BIG' ? 'SMALL' : 'BIG';
     reason = `${latestSize} Streak (${streak}x) Reversal`;
-    confidence = Math.min(88, 68 + streak * 4);
-  } else if (Math.abs(bigCount - smallCount) >= 5) {
+    confidence = Math.min(89, 70 + streak * 4);
+  } else if (s0 && s1 && s2 && s3 && s0 === s1 && s2 === s3 && s0 !== s2) {
+    // 2-2 pair pattern (e.g. BB SS -> B)
+    predictedSize = s0 === 'BIG' ? 'SMALL' : 'BIG';
+    reason = '2x2 Pair Cycle';
+    confidence = 76;
+  } else if (s0 && s1 && s2 && s0 !== s1 && s1 === s2 && s0 !== s2) {
+    // Mirror / alternating bounce
+    predictedSize = s1;
+    reason = 'Alternating Mirror';
+    confidence = 74;
+  } else if (Math.abs(recentBig - recentSmall) >= 4) {
+    predictedSize = recentBig > recentSmall ? 'SMALL' : 'BIG';
+    reason = 'Short-Window Rebalance';
+    confidence = Math.min(85, 68 + Math.abs(recentBig - recentSmall) * 3);
+  } else if (Math.abs(bigCount - smallCount) >= 6) {
     predictedSize = bigCount > smallCount ? 'SMALL' : 'BIG';
-    reason = 'Ratio Rebalance';
-    confidence = Math.min(84, 66 + Math.abs(bigCount - smallCount) * 2);
+    reason = '30-Round Mean Revert';
+    confidence = Math.min(82, 66 + Math.abs(bigCount - smallCount));
   } else {
-    // Follow short momentum or alternating pattern
-    const prevSize = windowSlice[1]?.sizeResult;
-    if (prevSize && prevSize !== latestSize) {
-      predictedSize = prevSize;
-      reason = 'Alternating Pattern';
-      confidence = 71;
-    } else {
-      predictedSize = latestSize;
-      reason = 'Momentum Follow';
-      confidence = 69;
-    }
+    // Balanced market: blend momentum with round transition signal
+    const followTrend = (roundDigest[0] % 10) < 6;
+    predictedSize = followTrend ? latestSize : latestSize === 'BIG' ? 'SMALL' : 'BIG';
+    reason = followTrend ? 'Momentum Wave' : 'Counter-Trend Shift';
+    confidence = 67 + (roundDigest[1] % 9);
   }
 
-  // Pick strongest candidate digit inside predictedSize (balancing missing gap + low recent count)
+  // Select best digit within predictedSize without getting stuck on one cold number
   const candidates = predictedSize === 'BIG' ? [5, 6, 7, 8, 9] : [0, 1, 2, 3, 4];
-  const digest = sha256Bytes(`TREND_TIEBREAK|${targetPeriodId}`);
+  const favorOdd = redRecent > greenRecent;
+  const favorEven = greenRecent > redRecent;
+  const lastActual = windowSlice[0].winningNumber;
+  const secondActual = windowSlice[1]?.winningNumber ?? -1;
+
   let bestDigit = candidates[0];
   let bestScore = -Infinity;
 
   candidates.forEach((d, idx) => {
-    const missingGap = digitLastSeen[d];
-    const scarcity = windowSlice.length - digitFreq[d];
-    const tieBreak = (digest[idx % digest.length] % 10) * 0.05;
-    const score = missingGap * 1.4 + scarcity * 0.6 + tieBreak;
+    const cappedGap = Math.min(4, digitLastSeen[d]);
+    const freqNorm = 1 - Math.min(1, digitFreq[d] / Math.max(1, windowSlice.length * 0.25));
+    const colorBoost =
+      (favorOdd && d % 2 === 1) || (favorEven && d % 2 === 0) ? 0.85 : 0;
+    const immediateRepeatPenalty = d === lastActual ? -1.4 : d === secondActual ? -0.5 : 0;
+    const entropyWave = (roundDigest[(idx + 2) % roundDigest.length] / 255) * 2.25;
+
+    const score =
+      cappedGap * 0.42 +
+      freqNorm * 0.75 +
+      colorBoost +
+      immediateRepeatPenalty +
+      entropyWave;
+
     if (score > bestScore) {
       bestScore = score;
       bestDigit = d;

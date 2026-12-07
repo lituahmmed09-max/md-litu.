@@ -1,9 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { collection, onSnapshot } from 'firebase/firestore';
-import { Activity, Eye, EyeOff, Lock, TrendingUp, X } from 'lucide-react';
+import { Activity, Eye, EyeOff, GripHorizontal, Lock, TrendingUp, X } from 'lucide-react';
 import { auth, db } from '../lib/firebase';
 import { BRAND_LOGO_URL } from '../lib/constants';
-import { normalizeGameResult } from '../lib/androidSync';
+import { normalizeGameResult, normalizeRoundOverride } from '../lib/androidSync';
 import {
   analyzeWingoMarketTrend,
   getGameSpecByInterval,
@@ -14,7 +14,7 @@ import {
   WINGO_GAMES,
 } from '../lib/wingoEngine';
 import { WingoChipBall } from './WingoBall';
-import type { GameResultDoc, WingoInterval } from '../types/rwin';
+import type { GameResultDoc, RoundOverrideDoc, WingoInterval } from '../types/rwin';
 
 interface SignalOverlayPanelProps {
   activeInterval: WingoInterval;
@@ -24,6 +24,18 @@ interface SignalOverlayPanelProps {
 
 const SIGNAL_KEY_HASH = 'cee42f66348418f86141c13ce2a84d1ee3ba65ea2f15154b731c9c6eb1d594a2';
 const SESSION_UNLOCK_KEY = 'rwin_signal_panel_unlocked_v1';
+const SESSION_START_MS_KEY = 'rwin_signal_session_start_ms_v1';
+
+function readStoredSessionStartMs(isUnlocked: boolean): number {
+  if (!isUnlocked) return 0;
+  try {
+    const raw = Number(sessionStorage.getItem(SESSION_START_MS_KEY) || 0);
+    if (Number.isFinite(raw) && raw > 0) return raw;
+  } catch {
+    // ignore
+  }
+  return Date.now();
+}
 
 export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
   activeInterval,
@@ -37,6 +49,17 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
       return false;
     }
   });
+  const [sessionStartMs, setSessionStartMs] = useState<number>(() =>
+    readStoredSessionStartMs(
+      (() => {
+        try {
+          return sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1';
+        } catch {
+          return false;
+        }
+      })()
+    )
+  );
   const [hidden, setHidden] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [accessKeyInput, setAccessKeyInput] = useState('');
@@ -44,12 +67,14 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
   const [keyError, setKeyError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [resultsMap, setResultsMap] = useState<Record<string, GameResultDoc>>({});
+  const [overridesMap, setOverridesMap] = useState<Record<string, RoundOverrideDoc>>({});
 
-  // Draggable position (clamped to viewport)
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{ x: number; y: number }>(() => ({
     x: typeof window !== 'undefined' && window.innerWidth < 420 ? 12 : 18,
     y: 74,
   }));
+  const [isDragging, setIsDragging] = useState(false);
   const dragRef = useRef<{
     dragging: boolean;
     startX: number;
@@ -69,14 +94,16 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
-  // Only listen to public closed gameResults when authenticated; logged-out Registration screen uses deterministic public rounds cleanly
+  // Listen to closed gameResults & roundOverrides only when authenticated (never peek active period)
   useEffect(() => {
     if (!authUid || auth.currentUser?.uid !== authUid) {
       setResultsMap({});
+      setOverridesMap({});
       return;
     }
     let active = true;
-    const unsub = onSnapshot(
+
+    const unsubResults = onSnapshot(
       collection(db, 'gameResults'),
       (snap) => {
         if (!active || auth.currentUser?.uid !== authUid) return;
@@ -92,25 +119,83 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
         console.warn('signal gameResults listener warning:', err);
       }
     );
+
+    const unsubOverrides = onSnapshot(
+      collection(db, 'roundOverrides'),
+      (snap) => {
+        if (!active || auth.currentUser?.uid !== authUid) return;
+        const next: Record<string, RoundOverrideDoc> = {};
+        snap.docs.forEach((d) => {
+          const item = normalizeRoundOverride(d.id, d.data() as Record<string, unknown>);
+          next[item.roundId] = item;
+        });
+        setOverridesMap(next);
+      },
+      (err) => {
+        if (!active || auth.currentUser?.uid !== authUid) return;
+        console.warn('signal roundOverrides listener warning:', err);
+      }
+    );
+
     return () => {
       active = false;
-      unsub();
+      unsubResults();
+      unsubOverrides();
     };
   }, [authUid]);
 
-  const clampPos = (nx: number, ny: number) => {
+  const clampPos = useCallback((nx: number, ny: number) => {
     if (typeof window === 'undefined') return { x: nx, y: ny };
-    const maxX = Math.max(8, window.innerWidth - 268);
-    const maxY = Math.max(8, window.innerHeight - 120);
+    const rect = panelRef.current?.getBoundingClientRect();
+    const width = rect?.width || (hidden ? 190 : 258);
+    const height = rect?.height || (hidden ? 42 : 260);
+    const maxX = Math.max(4, window.innerWidth - width - 4);
+    const maxY = Math.max(4, window.innerHeight - Math.min(height, window.innerHeight - 16) - 4);
     return {
-      x: Math.min(maxX, Math.max(8, nx)),
-      y: Math.min(maxY, Math.max(8, ny)),
+      x: Math.min(maxX, Math.max(4, nx)),
+      y: Math.min(maxY, Math.max(4, ny)),
     };
-  };
+  }, [hidden]);
 
-  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button, input')) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+  // Keep panel inside viewport on resize or expand/collapse
+  useEffect(() => {
+    setPos((prev) => clampPos(prev.x, prev.y));
+    const onResize = () => setPos((prev) => clampPos(prev.x, prev.y));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [clampPos, historyOpen, unlocked, hidden]);
+
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const handleMove = (e: PointerEvent) => {
+      if (!dragRef.current.dragging) return;
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      setPos(clampPos(dragRef.current.origX + dx, dragRef.current.origY + dy));
+    };
+
+    const handleEnd = () => {
+      dragRef.current.dragging = false;
+      setIsDragging(false);
+    };
+
+    window.addEventListener('pointermove', handleMove, { passive: true });
+    window.addEventListener('pointerup', handleEnd);
+    window.addEventListener('pointercancel', handleEnd);
+    return () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleEnd);
+      window.removeEventListener('pointercancel', handleEnd);
+    };
+  }, [clampPos, isDragging]);
+
+  const startDrag = (e: React.PointerEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement;
+    if (target.closest('button, input, select, textarea, a, [data-no-drag="true"]')) {
+      return;
+    }
+    e.preventDefault();
     dragRef.current = {
       dragging: true,
       startX: e.clientX,
@@ -118,23 +203,7 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
       origX: pos.x,
       origY: pos.y,
     };
-  };
-
-  const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current.dragging) return;
-    const dx = e.clientX - dragRef.current.startX;
-    const dy = e.clientY - dragRef.current.startY;
-    setPos(clampPos(dragRef.current.origX + dx, dragRef.current.origY + dy));
-  };
-
-  const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current.dragging) return;
-    dragRef.current.dragging = false;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
+    setIsDragging(true);
   };
 
   const periodInfo = useMemo(
@@ -143,28 +212,39 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
   );
 
   const activeSpec = getGameSpecByInterval(activeInterval);
+  const stepMs = activeSpec.duration * 1000;
   const periodAnchorMs = useMemo(
-    () => Math.floor(nowMs / (activeSpec.duration * 1000)) * activeSpec.duration * 1000 + 1000,
-    [activeSpec.duration, nowMs]
+    () => Math.floor(nowMs / stepMs) * stepMs + 1000,
+    [stepMs, nowMs]
   );
 
-  // Build 40 closed outcomes for trend window + 8-row live W/L history
+  // Build 48 closed outcomes for market trend analysis (only closed periods — active round is NEVER looked up)
   const closedOutcomes = useMemo(() => {
-    const periods = getRecentClosedPeriods(activeInterval, 42, periodAnchorMs);
+    const periods = getRecentClosedPeriods(activeInterval, 48, periodAnchorMs);
     return periods.map((p) =>
-      resolveWingoOutcome(p.gameCode, p.periodId, null, resultsMap[p.roundId])
+      resolveWingoOutcome(
+        p.gameCode,
+        p.periodId,
+        overridesMap[p.roundId],
+        resultsMap[p.roundId]
+      )
     );
-  }, [activeInterval, periodAnchorMs, resultsMap]);
+  }, [activeInterval, overridesMap, periodAnchorMs, resultsMap]);
 
   const currentSignal = useMemo(
     () => analyzeWingoMarketTrend(closedOutcomes, periodInfo.periodId),
     [closedOutcomes, periodInfo.periodId]
   );
 
-  const historyRows = useMemo(() => {
+  // Only show closed rounds that ended AFTER password unlock time (starting from the period running at unlock)
+  const trackedClosedRows = useMemo(() => {
+    if (!unlocked || !sessionStartMs) return [];
+    const currentPeriodStartMs = Math.floor(nowMs / stepMs) * stepMs;
     const rows = [];
-    const maxRows = Math.min(8, Math.max(0, closedOutcomes.length - 1));
-    for (let i = 0; i < maxRows; i++) {
+    const maxScan = Math.min(20, Math.max(0, closedOutcomes.length - 1));
+    for (let i = 0; i < maxScan; i++) {
+      const periodEndMs = currentPeriodStartMs - i * stepMs;
+      if (periodEndMs <= sessionStartMs) break;
       const actual = closedOutcomes[i];
       const priorWindow = closedOutcomes.slice(i + 1, i + 31);
       const predicted = analyzeWingoMarketTrend(priorWindow, actual.periodId);
@@ -180,10 +260,10 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
       });
     }
     return rows;
-  }, [closedOutcomes]);
+  }, [closedOutcomes, nowMs, sessionStartMs, stepMs, unlocked]);
 
-  const winCount = historyRows.filter((r) => r.won).length;
-  const lossCount = historyRows.length - winCount;
+  const winCount = trackedClosedRows.filter((r) => r.won).length;
+  const lossCount = trackedClosedRows.length - winCount;
 
   const handleActivatePanel = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -193,11 +273,14 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
       return;
     }
     if (sha256Hex(cleaned) === SIGNAL_KEY_HASH) {
+      const startNow = Date.now();
       setUnlocked(true);
+      setSessionStartMs(startNow);
       setKeyError('');
       setAccessKeyInput('');
       try {
         sessionStorage.setItem(SESSION_UNLOCK_KEY, '1');
+        sessionStorage.setItem(SESSION_START_MS_KEY, String(startNow));
       } catch {
         // ignore
       }
@@ -208,10 +291,12 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
 
   const handleLockPanel = () => {
     setUnlocked(false);
+    setSessionStartMs(0);
     setHistoryOpen(false);
     setKeyError('');
     try {
       sessionStorage.removeItem(SESSION_UNLOCK_KEY);
+      sessionStorage.removeItem(SESSION_START_MS_KEY);
     } catch {
       // ignore
     }
@@ -220,19 +305,16 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
   if (hidden) {
     return (
       <div
-        className="fixed z-[80] select-none"
+        ref={panelRef}
+        onPointerDown={startDrag}
+        className="fixed z-[80] select-none touch-none"
         style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
       >
-        <div
-          onPointerDown={handleHeaderPointerDown}
-          onPointerMove={handleHeaderPointerMove}
-          onPointerUp={handleHeaderPointerUp}
-          className="flex items-center gap-2 px-2.5 py-1.5 rounded-full bg-[#FBF7EE] border-2 border-[#E4A733] shadow-[0_6px_20px_rgba(15,23,42,0.22)] cursor-grab active:cursor-grabbing touch-none"
-        >
+        <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-full bg-[#FBF7EE] border-2 border-[#E4A733] shadow-[0_6px_20px_rgba(15,23,42,0.22)] cursor-grab active:cursor-grabbing">
           <img
             src={BRAND_LOGO_URL}
             alt="RWIN Signal"
-            className="w-6 h-6 rounded-full object-cover border border-[#E4A733]"
+            className="w-6 h-6 rounded-full object-cover border border-[#E4A733] pointer-events-none"
           />
           {unlocked ? (
             <div className="flex items-center gap-1.5 text-[11px] font-black">
@@ -268,27 +350,25 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
 
   return (
     <div
-      className="fixed z-[80] w-[258px] select-none"
+      ref={panelRef}
+      onPointerDown={startDrag}
+      className="fixed z-[80] w-[258px] select-none touch-none cursor-grab active:cursor-grabbing"
       style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
     >
       {/* Main Floating Analyzer Card */}
       <div className="rounded-[20px] bg-[#F7F1E5] border-2 border-[#E4A733] shadow-[0_12px_32px_rgba(15,23,42,0.26)] overflow-hidden">
-        {/* Draggable Top Bar */}
-        <div
-          onPointerDown={handleHeaderPointerDown}
-          onPointerMove={handleHeaderPointerMove}
-          onPointerUp={handleHeaderPointerUp}
-          className="px-3 pt-2.5 pb-2 flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing touch-none border-b border-[#E7DCC7]"
-        >
+        {/* Top Bar */}
+        <div className="px-3 pt-2.5 pb-2 flex items-center justify-between gap-2 border-b border-[#E7DCC7]">
           <div className="flex items-center gap-2 min-w-0">
             <img
               src={BRAND_LOGO_URL}
               alt="RWIN AI"
-              className="w-7 h-7 rounded-full object-cover border border-[#E4A733] shrink-0"
+              className="w-7 h-7 rounded-full object-cover border border-[#E4A733] shrink-0 pointer-events-none"
             />
             <div className="min-w-0">
-              <div className="text-[11px] font-black tracking-tight text-slate-900 truncate">
-                RWIN AI SIGNAL
+              <div className="text-[11px] font-black tracking-tight text-slate-900 truncate flex items-center gap-1">
+                <span>RWIN AI SIGNAL</span>
+                <GripHorizontal className="w-3 h-3 text-slate-400 shrink-0" />
               </div>
               <div className="text-[9px] font-bold text-[#B45309] leading-none">
                 MARKET ANALYZER
@@ -460,7 +540,7 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
         )}
       </div>
 
-      {/* Live Result History Card */}
+      {/* Live Result History Card (Tracks strictly from unlock period forward) */}
       {unlocked && historyOpen && (
         <div className="mt-2 rounded-[18px] bg-[#FBF7EE] border-2 border-[#E4A733] shadow-[0_12px_32px_rgba(15,23,42,0.28)] overflow-hidden">
           <div className="px-3 py-2 flex items-center justify-between border-b border-[#E7DCC7]">
@@ -482,8 +562,29 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
             </button>
           </div>
 
-          <div className="p-2.5 space-y-1.5 max-h-60 overflow-y-auto">
-            {historyRows.map((row) => (
+          <div
+            data-no-drag="true"
+            className="p-2.5 space-y-1.5 max-h-56 overflow-y-auto cursor-default touch-pan-y"
+          >
+            {/* Active waiting period */}
+            <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-xl bg-amber-100/80 border border-amber-300/70 text-[11px]">
+              <span className="font-mono font-bold text-slate-800">
+                #{periodInfo.periodId.slice(-5)}
+              </span>
+              <span
+                className={`font-black tracking-wide ${
+                  currentSignal.predictedSize === 'BIG' ? 'text-[#EA8300]' : 'text-[#0284C7]'
+                }`}
+              >
+                {currentSignal.predictedSize}
+              </span>
+              <WingoChipBall number={currentSignal.predictedNumber} size="xs" />
+              <span className="px-1.5 h-5 rounded-full text-[9px] font-black bg-[#F59E0B] text-slate-950 flex items-center justify-center shrink-0">
+                {String(periodInfo.remainingSec).padStart(2, '0')}S
+              </span>
+            </div>
+
+            {trackedClosedRows.map((row) => (
               <div
                 key={row.periodId}
                 className="flex items-center justify-between gap-2 px-2 py-1 rounded-xl bg-[#F4EDE0] text-[11px]"
@@ -506,6 +607,12 @@ export const SignalOverlayPanel: React.FC<SignalOverlayPanelProps> = ({
                 </span>
               </div>
             ))}
+
+            {trackedClosedRows.length === 0 && (
+              <div className="text-[10px] font-semibold text-slate-500 text-center py-1.5">
+                Tracking live from #{periodInfo.periodId.slice(-5)} — results appear as periods close.
+              </div>
+            )}
           </div>
         </div>
       )}
