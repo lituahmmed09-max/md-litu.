@@ -25,8 +25,8 @@ import {
   formatCurrency,
   getCurrencySymbol,
   getLocalDateString,
+  isOwnerAdminEmail,
   maskDisplayName,
-  OWNER_EMAIL,
   resolveAvatarUrl,
 } from '../lib/constants';
 import { getGameSpecByCode, getWingoPeriodInfo, WINGO_GAMES } from '../lib/wingoEngine';
@@ -77,7 +77,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<'ALL' | WingoInterval>('ALL');
 
   const isOwner =
-    (user.email || '').toLowerCase() === OWNER_EMAIL.toLowerCase() || user.role === 'SUPER_ADMIN';
+    isOwnerAdminEmail(user.email) || user.role === 'SUPER_ADMIN';
 
   const announcementText =
     language === 'BN'

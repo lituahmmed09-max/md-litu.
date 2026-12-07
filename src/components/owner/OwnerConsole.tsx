@@ -13,6 +13,7 @@ import {
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowLeftRight,
   Bell,
   Check,
   CheckCircle2,
@@ -30,8 +31,9 @@ import {
   formatCurrency,
   formatLocalTime,
   formatUsd,
+  isOwnerAdminEmail,
+  normalizeEmail,
   normalizeUserProfile,
-  OWNER_EMAIL,
   round2,
 } from '../../lib/constants';
 import {
@@ -183,6 +185,20 @@ function extractErrorMessage(err: unknown): string {
   return String(err || 'Unknown Firestore error');
 }
 
+const CANONICAL_USER_FIELDS = [
+  'userId',
+  'rwinId',
+  'referralCode',
+  'createdAt',
+  'vipLevel',
+  'checkInStreak',
+] as const;
+
+function hasCanonicalUserFields(data: Record<string, unknown> | undefined | null): boolean {
+  if (!data) return false;
+  return CANONICAL_USER_FIELDS.every((k) => data[k] !== undefined && data[k] !== null);
+}
+
 export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   adminUser,
   appConfig,
@@ -244,6 +260,15 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   const [manageCountry, setManageCountry] = useState<CountryCode>('BD');
   const [manageSaving, setManageSaving] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
+  const [mergeModal, setMergeModal] = useState<{
+    email: string;
+    group: UserProfile[];
+    sourceUid: string;
+    targetUid: string;
+  } | null>(null);
+  const [mergeSaving, setMergeSaving] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
 
   // Deposits / Withdrawals Queue state
   const [creditInputMap, setCreditInputMap] = useState<Record<string, string>>({});
@@ -358,18 +383,23 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   }, []);
 
   useEffect(() => {
-    const uid = auth.currentUser?.uid || adminUser.uid;
-    if (!uid) return;
-    const email = (auth.currentUser?.email || adminUser.email || '').toLowerCase();
+    const uid = adminUser.uid;
+    if (!uid || auth.currentUser?.uid !== uid) {
+      setAdminDocConfirmed(false);
+      return;
+    }
+    let active = true;
+    const email = normalizeEmail(auth.currentUser?.email || adminUser.email);
 
     const unsubAdmin = onSnapshot(
       doc(db, 'adminUsers', uid),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         if (snap.exists()) {
           setAdminDocConfirmed(true);
         } else {
           setAdminDocConfirmed(false);
-          if (email === OWNER_EMAIL.toLowerCase()) {
+          if (isOwnerAdminEmail(email)) {
             void setDoc(doc(db, 'adminUsers', uid), {
               uid,
               email,
@@ -381,105 +411,163 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
         }
       },
       (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setAdminDocConfirmed(false);
         console.warn('OwnerConsole adminUsers snapshot warning:', err);
       }
     );
 
-    return () => unsubAdmin();
+    return () => {
+      active = false;
+      unsubAdmin();
+    };
   }, [adminUser.uid, adminUser.email]);
 
   useEffect(() => {
-    if (!auth.currentUser || !adminDocConfirmed) return;
+    const uid = adminUser.uid;
+    if (!uid || auth.currentUser?.uid !== uid || !adminDocConfirmed) return;
+    let active = true;
+
     const unsubs = [
       onSnapshot(
         query(collection(db, 'users'), limit(300)),
         (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
           const list = snap.docs
             .map((d) => normalizeUserProfile(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
           setRawUsers(list);
         },
-        (err) => console.warn('Owner users snapshot warning:', err)
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner users snapshot warning:', err);
+        }
       ),
       onSnapshot(
         query(collection(db, 'wallets'), limit(300)),
         (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
           const map: Record<string, WalletDoc> = {};
           snap.docs.forEach((d) => {
             map[d.id] = normalizeWalletDoc(d.id, d.data() as Record<string, unknown>);
           });
           setWalletsById(map);
         },
-        (err) => console.warn('Owner wallets snapshot warning:', err)
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner wallets snapshot warning:', err);
+        }
       ),
       onSnapshot(
         query(collection(db, 'deposits'), limit(200)),
-        (snap) => setRawDeposits(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> }))),
-        (err) => console.warn('Owner deposits snapshot warning:', err)
+        (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          setRawDeposits(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> })));
+        },
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner deposits snapshot warning:', err);
+        }
       ),
       onSnapshot(
         query(collection(db, 'withdrawals'), limit(200)),
-        (snap) => setRawWithdrawals(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> }))),
-        (err) => console.warn('Owner withdrawals snapshot warning:', err)
+        (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          setRawWithdrawals(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> })));
+        },
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner withdrawals snapshot warning:', err);
+        }
       ),
       onSnapshot(
         query(collection(db, 'bets'), limit(250)),
-        (snap) => setRawBets(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> }))),
-        (err) => console.warn('Owner bets snapshot warning:', err)
+        (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          setRawBets(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> })));
+        },
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner bets snapshot warning:', err);
+        }
       ),
       onSnapshot(
         collection(db, 'roundOverrides'),
         (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
           setRoundOverrides(
             snap.docs
               .map((d) => normalizeRoundOverride(d.id, d.data() as Record<string, unknown>))
               .sort((a, b) => b.periodId.localeCompare(a.periodId))
           );
         },
-        (err) => console.warn('Owner roundOverrides snapshot warning:', err)
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner roundOverrides snapshot warning:', err);
+        }
       ),
       onSnapshot(
         query(collection(db, 'gameResults'), limit(100)),
         (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
           setGameResults(
             snap.docs
               .map((d) => normalizeGameResult(d.id, d.data() as Record<string, unknown>))
               .sort((a, b) => b.periodId.localeCompare(a.periodId))
           );
         },
-        (err) => console.warn('Owner gameResults snapshot warning:', err)
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner gameResults snapshot warning:', err);
+        }
       ),
       onSnapshot(
         collection(db, 'giftCodes'),
         (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
           setGiftCodes(
             snap.docs
               .map((d) => normalizeGiftCode(d.id, d.data() as Record<string, unknown>))
               .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
           );
         },
-        (err) => console.warn('Owner giftCodes snapshot warning:', err)
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner giftCodes snapshot warning:', err);
+        }
       ),
       onSnapshot(
         query(collection(db, 'serviceRequests'), limit(150)),
-        (snap) => setRawServiceRequests(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> }))),
-        (err) => console.warn('Owner serviceRequests snapshot warning:', err)
+        (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          setRawServiceRequests(snap.docs.map((d) => ({ id: d.id, raw: d.data() as Record<string, unknown> })));
+        },
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner serviceRequests snapshot warning:', err);
+        }
       ),
       onSnapshot(
         query(collection(db, 'adminLogs'), limit(150)),
         (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
           setAdminLogs(
             snap.docs
               .map((d) => normalizeAdminLog(d.id, d.data() as Record<string, unknown>))
               .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
           );
         },
-        (err) => console.warn('Owner adminLogs snapshot warning:', err)
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('Owner adminLogs snapshot warning:', err);
+        }
       ),
     ];
-    return () => unsubs.forEach((u) => u());
-  }, [adminDocConfirmed]);
+    return () => {
+      active = false;
+      unsubs.forEach((u) => u());
+    };
+  }, [adminDocConfirmed, adminUser.uid]);
 
   // Merge users + live walletsById so every user row reflects true wallet balance/turnover
   const users = useMemo(
@@ -548,19 +636,50 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
   const pendingSupCount = supportRequests.filter((s) => s.status === 'PENDING').length;
   const totalPendingAlerts = pendingDepCount + pendingWdCount + pendingSupCount;
 
+  const usersByNormalizedEmail = useMemo(() => {
+    const map: Record<string, UserProfile[]> = {};
+    users.forEach((u) => {
+      const key = normalizeEmail(u.email);
+      if (!key) return;
+      if (!map[key]) map[key] = [];
+      map[key].push(u);
+    });
+    return map;
+  }, [users]);
+
+  const duplicateEmailSet = useMemo(() => {
+    const set = new Set<string>();
+    Object.entries(usersByNormalizedEmail).forEach(([email, list]) => {
+      if (list.length >= 2) set.add(email);
+    });
+    return set;
+  }, [usersByNormalizedEmail]);
+
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
-    return users.filter((u) => {
+    const list = users.filter((u) => {
       if (countryFilter !== 'ALL' && u.country !== countryFilter) return false;
+      if (showDuplicatesOnly && !duplicateEmailSet.has(normalizeEmail(u.email))) return false;
       if (!q) return true;
       return (
         (u.nickname || '').toLowerCase().includes(q) ||
         (u.numericUid || '').includes(q) ||
+        (u.uid || '').toLowerCase().includes(q) ||
         (u.email || '').toLowerCase().includes(q) ||
         (u.inviteCode || '').toLowerCase().includes(q)
       );
     });
-  }, [countryFilter, userSearch, users]);
+    if (showDuplicatesOnly) {
+      return [...list].sort((a, b) => {
+        const emailCmp = normalizeEmail(a.email).localeCompare(normalizeEmail(b.email));
+        if (emailCmp !== 0) return emailCmp;
+        const aTotal = (a.balance || 0) + (a.vaultBalance || 0) + (a.lockedBalance || 0);
+        const bTotal = (b.balance || 0) + (b.vaultBalance || 0) + (b.lockedBalance || 0);
+        return bTotal - aTotal;
+      });
+    }
+    return list;
+  }, [countryFilter, duplicateEmailSet, showDuplicatesOnly, userSearch, users]);
 
   const filteredDeposits = useMemo(
     () => deposits.filter((d) => countryFilter === 'ALL' || d.country === countryFilter),
@@ -769,6 +888,240 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
       showError(err, `Unlock wallet name (${u.uid})`);
     } finally {
       setManageSaving(false);
+    }
+  };
+
+  const openMergeDuplicateModal = (u: UserProfile) => {
+    const emailKey = normalizeEmail(u.email);
+    const group = usersByNormalizedEmail[emailKey] || [];
+    if (group.length < 2) return;
+    const getTotalBal = (p: UserProfile) =>
+      round2((p.balance || 0) + (p.vaultBalance || 0) + (p.lockedBalance || 0));
+    const sorted = [...group].sort((a, b) => {
+      const diff = getTotalBal(b) - getTotalBal(a);
+      if (Math.abs(diff) > 0.001) return diff;
+      return (a.createdAt || '').localeCompare(b.createdAt || '');
+    });
+    const defaultSource = sorted[0];
+    const defaultTarget =
+      sorted.find((p) => p.uid !== defaultSource.uid && p.status === 'active') ||
+      sorted.find((p) => p.uid !== defaultSource.uid) ||
+      sorted[1];
+    setMergeError(null);
+    setMergeModal({
+      email: emailKey,
+      group: sorted,
+      sourceUid: defaultSource.uid,
+      targetUid: defaultTarget.uid,
+    });
+  };
+
+  const handleConfirmMergeDuplicate = async () => {
+    if (!mergeModal || mergeSaving) return;
+    const { sourceUid, targetUid, email, group } = mergeModal;
+    if (!sourceUid || !targetUid || sourceUid === targetUid) {
+      setMergeError('Source and Target accounts must be two different UIDs.');
+      return;
+    }
+
+    const srcProfile = group.find((p) => p.uid === sourceUid) || usersById[sourceUid];
+    const tgtProfile = group.find((p) => p.uid === targetUid) || usersById[targetUid];
+
+    setMergeSaving(true);
+    setMergeError(null);
+    try {
+      const mergedSummary = await runTransaction(db, async (tx) => {
+        const srcUserRef = doc(db, 'users', sourceUid);
+        const tgtUserRef = doc(db, 'users', targetUid);
+        const srcWalletRef = doc(db, 'wallets', sourceUid);
+        const tgtWalletRef = doc(db, 'wallets', targetUid);
+
+        const [srcUserSnap, tgtUserSnap, srcWalletSnap, tgtWalletSnap] = await Promise.all([
+          tx.get(srcUserRef),
+          tx.get(tgtUserRef),
+          tx.get(srcWalletRef),
+          tx.get(tgtWalletRef),
+        ]);
+
+        const srcWalletData = srcWalletSnap.exists()
+          ? (srcWalletSnap.data() as Record<string, unknown>)
+          : {};
+        const tgtWalletData = tgtWalletSnap.exists()
+          ? (tgtWalletSnap.data() as Record<string, unknown>)
+          : {};
+
+        const srcAvail = round2(Math.max(0, Number(srcWalletData.availableBalance ?? 0) || 0));
+        const srcLocked = round2(Math.max(0, Number(srcWalletData.lockedBalance ?? 0) || 0));
+        const srcVault = round2(Math.max(0, Number(srcWalletData.vaultBalance ?? 0) || 0));
+        const srcTotal = round2(
+          srcWalletData.totalBalance !== undefined
+            ? Math.max(0, Number(srcWalletData.totalBalance) || 0)
+            : srcAvail + srcLocked + srcVault
+        );
+        const srcDeposit = round2(Math.max(0, Number(srcWalletData.totalDeposit ?? 0) || 0));
+        const srcWithdrawal = round2(Math.max(0, Number(srcWalletData.totalWithdrawal ?? 0) || 0));
+        const srcProfit = round2(Number(srcWalletData.totalProfit ?? 0) || 0);
+        const srcLoss = round2(Math.max(0, Number(srcWalletData.totalLoss ?? 0) || 0));
+        const srcBetVol = round2(Math.max(0, Number(srcWalletData.totalBetVolume ?? 0) || 0));
+        const srcTurnover = round2(Math.max(0, Number(srcWalletData.withdrawTurnoverRequired ?? 0) || 0));
+
+        const tgtAvail = round2(Math.max(0, Number(tgtWalletData.availableBalance ?? 0) || 0));
+        const tgtLocked = round2(Math.max(0, Number(tgtWalletData.lockedBalance ?? 0) || 0));
+        const tgtVault = round2(Math.max(0, Number(tgtWalletData.vaultBalance ?? 0) || 0));
+        const tgtTotalBefore = round2(
+          tgtWalletData.totalBalance !== undefined
+            ? Math.max(0, Number(tgtWalletData.totalBalance) || 0)
+            : tgtAvail + tgtLocked + tgtVault
+        );
+
+        const nextTgtAvail = round2(tgtAvail + srcAvail + srcLocked);
+        const nextTgtVault = round2(tgtVault + srcVault);
+        const nextTgtTotal = round2(nextTgtAvail + tgtLocked + nextTgtVault);
+        const nextTgtDeposit = round2(Math.max(0, Number(tgtWalletData.totalDeposit ?? 0) || 0) + srcDeposit);
+        const nextTgtWithdrawal = round2(Math.max(0, Number(tgtWalletData.totalWithdrawal ?? 0) || 0) + srcWithdrawal);
+        const nextTgtProfit = round2((Number(tgtWalletData.totalProfit ?? 0) || 0) + srcProfit);
+        const nextTgtLoss = round2(Math.max(0, Number(tgtWalletData.totalLoss ?? 0) || 0) + srcLoss);
+        const nextTgtBetVol = round2(Math.max(0, Number(tgtWalletData.totalBetVolume ?? 0) || 0) + srcBetVol);
+        const nextTgtTurnover = round2(
+          Math.max(0, Number(tgtWalletData.withdrawTurnoverRequired ?? 0) || 0) + srcTurnover
+        );
+
+        if (tgtWalletSnap.exists()) {
+          tx.update(tgtWalletRef, {
+            availableBalance: nextTgtAvail,
+            vaultBalance: nextTgtVault,
+            totalBalance: nextTgtTotal,
+            totalDeposit: nextTgtDeposit,
+            totalWithdrawal: nextTgtWithdrawal,
+            totalProfit: nextTgtProfit,
+            totalLoss: nextTgtLoss,
+            totalBetVolume: nextTgtBetVol,
+            withdrawTurnoverRequired: nextTgtTurnover,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(tgtWalletRef, {
+            userId: targetUid,
+            availableBalance: nextTgtAvail,
+            lockedBalance: tgtLocked,
+            vaultBalance: nextTgtVault,
+            totalBalance: nextTgtTotal,
+            totalDeposit: nextTgtDeposit,
+            totalWithdrawal: nextTgtWithdrawal,
+            totalProfit: nextTgtProfit,
+            totalLoss: nextTgtLoss,
+            totalBetVolume: nextTgtBetVol,
+            withdrawTurnoverRequired: nextTgtTurnover,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (srcWalletSnap.exists()) {
+          tx.update(srcWalletRef, {
+            availableBalance: 0,
+            lockedBalance: 0,
+            vaultBalance: 0,
+            totalBalance: 0,
+            withdrawTurnoverRequired: 0,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const srcUserRaw = srcUserSnap.exists()
+          ? (srcUserSnap.data() as Record<string, unknown>)
+          : undefined;
+        const tgtUserRaw = tgtUserSnap.exists()
+          ? (tgtUserSnap.data() as Record<string, unknown>)
+          : undefined;
+
+        if (tgtUserSnap.exists() && hasCanonicalUserFields(tgtUserRaw)) {
+          const tgtPatch: Record<string, unknown> = {};
+          const srcVip = Math.min(10, Math.max(0, Math.trunc(Number(srcUserRaw?.vipLevel ?? 0) || 0)));
+          const tgtVip = Math.min(10, Math.max(0, Math.trunc(Number(tgtUserRaw?.vipLevel ?? 0) || 0)));
+          if (srcVip > tgtVip) {
+            tgtPatch.vipLevel = srcVip;
+          }
+          const srcLockedName = String(srcUserRaw?.lockedWalletFullName || '').trim();
+          const tgtLockedName = String(tgtUserRaw?.lockedWalletFullName || '').trim();
+          if (!tgtLockedName && srcLockedName.length >= 2) {
+            tgtPatch.lockedWalletFullName = srcLockedName;
+            tgtPatch.walletNameChangeAllowed = false;
+          }
+          if (Object.keys(tgtPatch).length > 0) {
+            tgtPatch.updatedAt = serverTimestamp();
+            tx.update(tgtUserRef, tgtPatch);
+          }
+        }
+
+        if (srcUserSnap.exists() && hasCanonicalUserFields(srcUserRaw)) {
+          tx.update(srcUserRef, {
+            status: 'SUSPENDED',
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (srcTotal > 0) {
+          tx.set(doc(collection(db, 'transactions')), {
+            userId: sourceUid,
+            type: 'ADMIN_DEBIT',
+            direction: 'DEBIT',
+            amount: srcTotal,
+            balanceBefore: srcTotal,
+            balanceAfter: 0,
+            referenceId: targetUid,
+            note: `Duplicate Gmail (${email}) merged into UID ${tgtProfile?.numericUid || targetUid}`,
+            createdAt: serverTimestamp(),
+          });
+          tx.set(doc(collection(db, 'transactions')), {
+            userId: targetUid,
+            type: 'ADMIN_CREDIT',
+            direction: 'CREDIT',
+            amount: srcTotal,
+            balanceBefore: tgtTotalBefore,
+            balanceAfter: nextTgtTotal,
+            referenceId: sourceUid,
+            note: `Merged duplicate Gmail (${email}) from UID ${srcProfile?.numericUid || sourceUid}`,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        const currencyCountry = tgtProfile?.country || srcProfile?.country || 'BD';
+        tx.set(doc(collection(db, 'notifications')), {
+          userId: targetUid,
+          title: 'Account Balance Merged',
+          message:
+            srcTotal > 0
+              ? `${formatCurrency(srcTotal, currencyCountry)} from duplicate UID ${srcProfile?.numericUid || sourceUid} (${email}) has been merged into your active account.`
+              : `Duplicate account UID ${srcProfile?.numericUid || sourceUid} (${email}) has been merged into your active account.`,
+          type: 'ANNOUNCEMENT',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+
+        tx.set(doc(collection(db, 'adminLogs')), {
+          adminUid: adminUser.uid,
+          adminEmail: adminUser.email,
+          action: 'MERGE_DUPLICATE_ACCOUNT',
+          targetType: 'user',
+          targetId: targetUid,
+          details: `Merged duplicate ${email}: source ${srcProfile?.numericUid || sourceUid} (${sourceUid}, bal ${srcTotal}) -> target ${tgtProfile?.numericUid || targetUid} (${targetUid}, new bal ${nextTgtTotal})`,
+          createdAt: serverTimestamp(),
+        });
+
+        return { srcTotal, nextTgtTotal, currencyCountry };
+      });
+
+      showSuccess(
+        `Merged ${formatCurrency(mergedSummary.srcTotal, mergedSummary.currencyCountry)} from UID ${srcProfile?.numericUid || sourceUid} into UID ${tgtProfile?.numericUid || targetUid}.`
+      );
+      setMergeModal(null);
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      setMergeError(msg);
+      showError(err, `Merge duplicate (${email})`);
+    } finally {
+      setMergeSaving(false);
     }
   };
 
@@ -1489,20 +1842,48 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
         {/* 2. Users */}
         {activeTab === 'users' && (
           <div className="bg-white rounded-3xl border border-slate-200/80 p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Users className="w-5 h-5 text-slate-700" />
-                <h3 className="text-base font-extrabold text-slate-900">
-                  Registered Users ({filteredUsers.length})
-                </h3>
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-2">
+                  <Users className="w-5 h-5 text-slate-700" />
+                  <h3 className="text-base font-extrabold text-slate-900">
+                    Registered Users ({filteredUsers.length})
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setShowDuplicatesOnly(false)}
+                    className={`px-3 h-7 rounded-lg text-[11px] font-bold transition-colors ${
+                      !showDuplicatesOnly
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    All Users ({users.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowDuplicatesOnly(true)}
+                    className={`px-3 h-7 rounded-lg text-[11px] font-bold transition-colors flex items-center gap-1 ${
+                      showDuplicatesOnly
+                        ? 'bg-amber-600 text-white'
+                        : duplicateEmailSet.size > 0
+                          ? 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                          : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <span>Duplicate Gmails ({duplicateEmailSet.size})</span>
+                  </button>
+                </div>
               </div>
-              <div className="relative w-full sm:w-80">
+              <div className="relative w-full lg:w-80">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={userSearch}
                   onChange={(e) => setUserSearch(e.target.value)}
-                  placeholder="Search UID, name, email, or invite code..."
+                  placeholder="Search UID, Auth UID, name, email, or invite..."
                   className="w-full h-10 pl-9 pr-3 rounded-xl border border-slate-200 text-xs"
                 />
               </div>
@@ -1521,98 +1902,120 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredUsers.map((u) => (
-                    <tr key={u.uid} className="hover:bg-slate-50/70">
-                      <td className="py-3 pr-3">
-                        <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                          <span>{u.nickname}</span>
-                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-mono font-bold">
-                            VIP {u.vipLevel}
-                          </span>
-                        </div>
-                        <div className="font-mono text-slate-500">UID {u.numericUid} · {u.email}</div>
-                        {u.lockedWalletFullName && (
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            Wallet Holder: <span className="font-semibold text-slate-700">{u.lockedWalletFullName}</span>{' '}
-                            {u.walletNameChangeAllowed ? '(Unlocked)' : '(Locked)'}
+                  {filteredUsers.map((u) => {
+                    const emailKey = normalizeEmail(u.email);
+                    const duplicateGroup = emailKey ? usersByNormalizedEmail[emailKey] || [] : [];
+                    const isDuplicateEmail = duplicateGroup.length >= 2;
+                    return (
+                      <tr key={u.uid} className="hover:bg-slate-50/70">
+                        <td className="py-3 pr-3">
+                          <div className="font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
+                            <span>{u.nickname}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-mono font-bold">
+                              VIP {u.vipLevel}
+                            </span>
+                            {isDuplicateEmail && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold">
+                                Duplicate Gmail ({duplicateGroup.length} UIDs)
+                              </span>
+                            )}
                           </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 font-bold">{u.country} ({u.currency})</td>
-                      <td className="py-3 px-3">
-                        <div className="inline-flex items-center gap-1.5">
-                          <span className="font-mono font-bold text-slate-900">{u.inviteCode}</span>
+                          <div className="font-mono text-slate-500">UID {u.numericUid} · {u.email}</div>
+                          <div className="font-mono text-[10px] text-slate-400">
+                            Auth UID: {u.uid}
+                          </div>
+                          {u.lockedWalletFullName && (
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              Wallet Holder: <span className="font-semibold text-slate-700">{u.lockedWalletFullName}</span>{' '}
+                              {u.walletNameChangeAllowed ? '(Unlocked)' : '(Locked)'}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-bold">{u.country} ({u.currency})</td>
+                        <td className="py-3 px-3">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-mono font-bold text-slate-900">{u.inviteCode}</span>
+                            <button
+                              type="button"
+                              onClick={() => copyText(u.inviteCode, `inv_${u.uid}`)}
+                              className="p-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700"
+                              title="Copy Invite Code"
+                            >
+                              {copiedKey === `inv_${u.uid}` ? (
+                                <Check className="w-3 h-3 text-[#16A34A]" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                            </button>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 font-mono">
+                          <div className="font-bold text-slate-900">
+                            Avail: {formatCurrency(u.balance, u.country)}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Vault: {formatCurrency(u.vaultBalance || 0, u.country)} · Turn: {formatCurrency(u.turnoverRequired || 0, u.country)}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`font-bold ${
+                              u.status === 'active' ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                            }`}
+                          >
+                            {u.status === 'active' ? 'ACTIVE' : 'SUSPENDED'}
+                          </span>
+                        </td>
+                        <td className="py-3 pl-3 text-right space-x-1.5 whitespace-nowrap">
+                          {isDuplicateEmail && (
+                            <button
+                              type="button"
+                              onClick={() => openMergeDuplicateModal(u)}
+                              className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold"
+                            >
+                              Merge Duplicate
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => copyText(u.inviteCode, `inv_${u.uid}`)}
-                            className="p-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700"
-                            title="Copy Invite Code"
+                            onClick={() => {
+                              setAdjustUser(u);
+                              setAdjustMode('add');
+                              setAdjustAmount('0');
+                              setAdjustTurnover(String(u.turnoverRequired || 0));
+                              setAdjustNote('');
+                              setAdjustModalError(null);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white font-bold"
                           >
-                            {copiedKey === `inv_${u.uid}` ? (
-                              <Check className="w-3 h-3 text-[#16A34A]" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
+                            Adjust
                           </button>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-mono">
-                        <div className="font-bold text-slate-900">
-                          Avail: {formatCurrency(u.balance, u.country)}
-                        </div>
-                        <div className="text-[11px] text-slate-500">
-                          Vault: {formatCurrency(u.vaultBalance || 0, u.country)} · Turn: {formatCurrency(u.turnoverRequired || 0, u.country)}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`font-bold ${
-                            u.status === 'active' ? 'text-[#16A34A]' : 'text-[#DC2626]'
-                          }`}
-                        >
-                          {u.status === 'active' ? 'ACTIVE' : 'SUSPENDED'}
-                        </span>
-                      </td>
-                      <td className="py-3 pl-3 text-right space-x-1.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAdjustUser(u);
-                            setAdjustMode('add');
-                            setAdjustAmount('0');
-                            setAdjustTurnover(String(u.turnoverRequired || 0));
-                            setAdjustNote('');
-                            setAdjustModalError(null);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white font-bold"
-                        >
-                          Adjust
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setManageUser(u);
-                            setManageVipLevel(String(u.vipLevel || 0));
-                            setManageCountry(u.country);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold"
-                        >
-                          Manage
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleSuspend(u)}
-                          className={`px-2.5 py-1.5 rounded-lg font-bold ${
-                            u.status === 'active'
-                              ? 'bg-red-50 text-red-700'
-                              : 'bg-emerald-50 text-[#16A34A]'
-                          }`}
-                        >
-                          {u.status === 'active' ? 'Suspend' : 'Activate'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setManageUser(u);
+                              setManageVipLevel(String(u.vipLevel || 0));
+                              setManageCountry(u.country);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold"
+                          >
+                            Manage
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSuspend(u)}
+                            className={`px-2.5 py-1.5 rounded-lg font-bold ${
+                              u.status === 'active'
+                                ? 'bg-red-50 text-red-700'
+                                : 'bg-emerald-50 text-[#16A34A]'
+                            }`}
+                          >
+                            {u.status === 'active' ? 'Suspend' : 'Activate'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1818,6 +2221,203 @@ export const OwnerConsole: React.FC<OwnerConsoleProps> = ({
                 </form>
               </div>
             )}
+
+            {mergeModal && (() => {
+              const sourceAcc =
+                mergeModal.group.find((p) => p.uid === mergeModal.sourceUid) || mergeModal.group[0];
+              const targetAcc =
+                mergeModal.group.find((p) => p.uid === mergeModal.targetUid) || mergeModal.group[1];
+              const srcTotalBal = sourceAcc
+                ? round2((sourceAcc.balance || 0) + (sourceAcc.vaultBalance || 0) + (sourceAcc.lockedBalance || 0))
+                : 0;
+              const tgtTotalBal = targetAcc
+                ? round2((targetAcc.balance || 0) + (targetAcc.vaultBalance || 0) + (targetAcc.lockedBalance || 0))
+                : 0;
+              return (
+                <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+                  <div className="max-w-xl w-full bg-white rounded-3xl border border-slate-200 p-6 space-y-4 shadow-xl">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-base font-extrabold text-slate-900">
+                          Merge Duplicate Gmail Accounts
+                        </h3>
+                        <p className="text-xs font-mono text-slate-500 mt-0.5 break-all">
+                          {mergeModal.email} · {mergeModal.group.length} linked UIDs found
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => !mergeSaving && setMergeModal(null)}
+                        className="p-1.5 rounded-lg bg-slate-100 text-slate-600 hover:text-slate-900"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {mergeError && (
+                      <div className="rounded-xl bg-red-50 border border-red-200 p-2.5 text-xs text-red-700 font-semibold break-all">
+                        {mergeError}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="p-3.5 rounded-2xl bg-red-50/60 border border-red-200 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-extrabold uppercase tracking-wider text-red-700">
+                            Source Account (Will Zero)
+                          </span>
+                        </div>
+                        {mergeModal.group.length > 2 && (
+                          <select
+                            value={mergeModal.sourceUid}
+                            onChange={(e) => {
+                              const nextSrc = e.target.value;
+                              setMergeModal((prev) => {
+                                if (!prev) return prev;
+                                const nextTgt =
+                                  prev.targetUid === nextSrc
+                                    ? prev.group.find((p) => p.uid !== nextSrc)?.uid || prev.targetUid
+                                    : prev.targetUid;
+                                return { ...prev, sourceUid: nextSrc, targetUid: nextTgt };
+                              });
+                            }}
+                            className="w-full h-8 px-2 rounded-lg border border-red-200 bg-white text-[11px] font-mono font-bold"
+                          >
+                            {mergeModal.group.map((p) => (
+                              <option key={p.uid} value={p.uid}>
+                                UID {p.numericUid} ({p.uid.slice(0, 8)}...)
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {sourceAcc && (
+                          <div className="space-y-1 text-xs">
+                            <div className="font-bold text-slate-900">
+                              {sourceAcc.nickname} · VIP {sourceAcc.vipLevel}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-600">
+                              UID {sourceAcc.numericUid} ({sourceAcc.status.toUpperCase()})
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 break-all">
+                              Auth UID: {sourceAcc.uid}
+                            </div>
+                            <div className="pt-1 border-t border-red-200/70 font-mono font-bold text-slate-900">
+                              Avail: {formatCurrency(sourceAcc.balance, sourceAcc.country)}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-600">
+                              Vault: {formatCurrency(sourceAcc.vaultBalance || 0, sourceAcc.country)} · Total: {formatCurrency(srcTotalBal, sourceAcc.country)}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#16A34A]">
+                            Target Account (Will Keep)
+                          </span>
+                        </div>
+                        {mergeModal.group.length > 2 && (
+                          <select
+                            value={mergeModal.targetUid}
+                            onChange={(e) => {
+                              const nextTgt = e.target.value;
+                              setMergeModal((prev) => {
+                                if (!prev) return prev;
+                                const nextSrc =
+                                  prev.sourceUid === nextTgt
+                                    ? prev.group.find((p) => p.uid !== nextTgt)?.uid || prev.sourceUid
+                                    : prev.sourceUid;
+                                return { ...prev, sourceUid: nextSrc, targetUid: nextTgt };
+                              });
+                            }}
+                            className="w-full h-8 px-2 rounded-lg border border-emerald-200 bg-white text-[11px] font-mono font-bold"
+                          >
+                            {mergeModal.group.map((p) => (
+                              <option key={p.uid} value={p.uid}>
+                                UID {p.numericUid} ({p.uid.slice(0, 8)}...)
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {targetAcc && (
+                          <div className="space-y-1 text-xs">
+                            <div className="font-bold text-slate-900">
+                              {targetAcc.nickname} · VIP {targetAcc.vipLevel}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-600">
+                              UID {targetAcc.numericUid} ({targetAcc.status.toUpperCase()})
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 break-all">
+                              Auth UID: {targetAcc.uid}
+                            </div>
+                            <div className="pt-1 border-t border-emerald-200/70 font-mono font-bold text-slate-900">
+                              Avail: {formatCurrency(targetAcc.balance, targetAcc.country)}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-600">
+                              Vault: {formatCurrency(targetAcc.vaultBalance || 0, targetAcc.country)} · Total: {formatCurrency(tgtTotalBal, targetAcc.country)}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex justify-center">
+                      <button
+                        type="button"
+                        disabled={mergeSaving}
+                        onClick={() =>
+                          setMergeModal((prev) =>
+                            prev
+                              ? { ...prev, sourceUid: prev.targetUid, targetUid: prev.sourceUid }
+                              : prev
+                          )
+                        }
+                        className="px-3.5 h-9 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5"
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                        <span>Swap Source &lt;-&gt; Target</span>
+                      </button>
+                    </div>
+
+                    <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-950 space-y-1">
+                      <p className="font-bold">Atomic Merge Summary:</p>
+                      <p>
+                        Transfers all available, locked, and vault balances plus deposit/withdraw/bet stats from Source UID{' '}
+                        <span className="font-mono font-bold">{sourceAcc?.numericUid}</span> into Target UID{' '}
+                        <span className="font-mono font-bold">{targetAcc?.numericUid}</span>.
+                      </p>
+                      <p className="text-[11px] text-amber-800">
+                        Resulting Target total balance:{' '}
+                        <span className="font-mono font-bold">
+                          {formatCurrency(round2(srcTotalBal + tgtTotalBal), targetAcc?.country || 'BD')}
+                        </span>
+                        . Source wallet will be zeroed and suspended (audit logs & transactions recorded).
+                      </p>
+                    </div>
+
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={mergeSaving}
+                        onClick={() => setMergeModal(null)}
+                        className="flex-1 h-10 rounded-xl bg-slate-100 text-xs font-bold"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={mergeSaving || !sourceAcc || !targetAcc || sourceAcc.uid === targetAcc.uid}
+                        onClick={handleConfirmMergeDuplicate}
+                        className="flex-1 h-10 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold disabled:opacity-60"
+                      >
+                        {mergeSaving ? 'Merging...' : 'Confirm Merge Accounts'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
 

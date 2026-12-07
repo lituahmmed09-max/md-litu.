@@ -65,12 +65,14 @@ export const ActivityAnalytics: React.FC<ActivityAnalyticsProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
-    const uid = user?.uid || auth.currentUser.uid;
+    const uid = user?.uid;
+    if (!uid || auth.currentUser?.uid !== uid) return;
+    let active = true;
 
     const unsubOv = onSnapshot(
       collection(db, 'roundOverrides'),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         const next: Record<string, RoundOverrideDoc> = {};
         snap.docs.forEach((d) => {
           const item = normalizeRoundOverride(d.id, d.data() as Record<string, unknown>);
@@ -78,12 +80,16 @@ export const ActivityAnalytics: React.FC<ActivityAnalyticsProps> = ({
         });
         setOverridesMap(next);
       },
-      (err) => console.warn('activity roundOverrides warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('activity roundOverrides warning:', err);
+      }
     );
 
     const unsubRes = onSnapshot(
       collection(db, 'gameResults'),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         const next: Record<string, GameResultDoc> = {};
         snap.docs.forEach((d) => {
           const item = normalizeGameResult(d.id, d.data() as Record<string, unknown>);
@@ -91,34 +97,46 @@ export const ActivityAnalytics: React.FC<ActivityAnalyticsProps> = ({
         });
         setResultsMap(next);
       },
-      (err) => console.warn('activity gameResults warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('activity gameResults warning:', err);
+      }
     );
 
     const unsubBets = onSnapshot(
       query(collection(db, 'bets'), where('userId', '==', uid)),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setMyBets(
           snap.docs
             .map((d) => normalizeBet(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         );
       },
-      (err) => console.warn('activity bets warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('activity bets warning:', err);
+      }
     );
 
     const unsubTx = onSnapshot(
       query(collection(db, 'transactions'), where('userId', '==', uid)),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setTransactions(
           snap.docs
             .map((d) => normalizeTransaction(d.id, d.data() as Record<string, unknown>, user.country))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         );
       },
-      (err) => console.warn('activity tx warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('activity tx warning:', err);
+      }
     );
 
     return () => {
+      active = false;
       unsubOv();
       unsubRes();
       unsubBets();

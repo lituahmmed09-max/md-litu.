@@ -11,6 +11,14 @@ import type {
 
 export const OWNER_EMAIL = 'lituahmmed85@gmail.com';
 
+export function normalizeEmail(email?: string | null): string {
+  return String(email || '').trim().toLowerCase();
+}
+
+export function isOwnerAdminEmail(email?: string | null): boolean {
+  return normalizeEmail(email) === OWNER_EMAIL.trim().toLowerCase();
+}
+
 export const BRAND_LOGO_URL = './src/assets/images/rwin_brand_emblem_1796407650507.jpg';
 export const PROMO_BANNER_URL = './src/assets/images/promo_wingo_banner_1796407650719.jpg';
 
@@ -454,9 +462,9 @@ export function normalizeUserProfile(
   fallbackEmail = ''
 ): UserProfile {
   const uid = String(raw.userId || raw.uid || docId || '');
-  const email = String(raw.email || fallbackEmail || '').toLowerCase();
+  const email = normalizeEmail(String(raw.email || fallbackEmail || ''));
   const isOwner =
-    email === OWNER_EMAIL.toLowerCase() ||
+    isOwnerAdminEmail(email) ||
     String(raw.role || '').toUpperCase() === 'SUPER_ADMIN' ||
     String(raw.role || '').toUpperCase() === 'ADMIN' ||
     String(raw.role || '').toUpperCase() === 'OWNER';

@@ -48,11 +48,14 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
   const inviteUrl = `${window.location.origin}${window.location.pathname}?ref=${user.inviteCode}`;
 
   useEffect(() => {
-    const uid = user?.uid || auth.currentUser?.uid;
-    if (!auth.currentUser || !uid) return;
+    const uid = user?.uid;
+    if (!uid || auth.currentUser?.uid !== uid) return;
+    let active = true;
+
     const unsubRef = onSnapshot(
       query(collection(db, 'referrals'), where('referrerId', '==', uid)),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setReferrals(
           snap.docs
             .map((d) => {
@@ -78,22 +81,30 @@ export const PromotionScreen: React.FC<PromotionScreenProps> = ({
             .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
         );
       },
-      (err) => console.warn('referrals listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('referrals listener warning:', err);
+      }
     );
 
     const unsubComm = onSnapshot(
       query(collection(db, 'commissions'), where('referrerUid', '==', uid)),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setCommissions(
           snap.docs
             .map((d) => d.data() as CommissionRecord)
             .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
         );
       },
-      (err) => console.warn('commissions listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('commissions listener warning:', err);
+      }
     );
 
     return () => {
+      active = false;
       unsubRef();
       unsubComm();
     };

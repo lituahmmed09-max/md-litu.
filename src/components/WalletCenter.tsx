@@ -228,43 +228,56 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
   const allWithdrawalAccounts = withdrawalAccountsProp ?? localWithdrawalAccounts;
 
   useEffect(() => {
-    const uid = user?.uid || auth.currentUser?.uid;
-    if (!auth.currentUser || !uid) return;
+    const uid = user?.uid;
+    if (!uid || auth.currentUser?.uid !== uid) return;
+    let active = true;
 
     const unsubDep = onSnapshot(
       query(collection(db, 'deposits'), where('userId', '==', uid)),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setDeposits(
           snap.docs
             .map((d) => normalizeDeposit(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         );
       },
-      (err) => console.warn('deposits listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('deposits listener warning:', err);
+      }
     );
 
     const unsubWd = onSnapshot(
       query(collection(db, 'withdrawals'), where('userId', '==', uid)),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setWithdrawals(
           snap.docs
             .map((d) => normalizeWithdrawal(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         );
       },
-      (err) => console.warn('withdrawals listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('withdrawals listener warning:', err);
+      }
     );
 
     const unsubTx = onSnapshot(
       query(collection(db, 'transactions'), where('userId', '==', uid)),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setTransactions(
           snap.docs
             .map((d) => normalizeTransaction(d.id, d.data() as Record<string, unknown>, user.country))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         );
       },
-      (err) => console.warn('transactions listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('transactions listener warning:', err);
+      }
     );
 
     let unsubAcc: (() => void) | undefined;
@@ -272,17 +285,22 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
       unsubAcc = onSnapshot(
         collection(db, 'users', uid, 'withdrawalAccounts'),
         (snap) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
           setLocalWithdrawalAccounts(
             snap.docs
               .map((d) => normalizeWithdrawalAccount(d.id, d.data() as Record<string, unknown>))
               .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
           );
         },
-        (err) => console.warn('withdrawalAccounts listener warning:', err)
+        (err) => {
+          if (!active || auth.currentUser?.uid !== uid) return;
+          console.warn('withdrawalAccounts listener warning:', err);
+        }
       );
     }
 
     return () => {
+      active = false;
       unsubDep();
       unsubWd();
       unsubTx();

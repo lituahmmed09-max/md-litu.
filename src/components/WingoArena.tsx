@@ -196,10 +196,14 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
 
   // Real-time listeners: roundOverrides, gameResults, and user's own bets
   useEffect(() => {
-    if (!auth.currentUser) return;
+    const uid = user?.uid;
+    if (!uid || auth.currentUser?.uid !== uid) return;
+    let active = true;
+
     const unsubOverrides = onSnapshot(
       collection(db, 'roundOverrides'),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         const next: Record<string, RoundOverrideDoc> = {};
         snap.docs.forEach((d) => {
           const item = normalizeRoundOverride(d.id, d.data() as Record<string, unknown>);
@@ -207,12 +211,16 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         });
         setOverridesMap(next);
       },
-      (err) => console.warn('roundOverrides listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('roundOverrides listener warning:', err);
+      }
     );
 
     const unsubResults = onSnapshot(
       collection(db, 'gameResults'),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         const next: Record<string, GameResultDoc> = {};
         snap.docs.forEach((d) => {
           const item = normalizeGameResult(d.id, d.data() as Record<string, unknown>);
@@ -220,30 +228,42 @@ export const WingoArena: React.FC<WingoArenaProps> = ({
         });
         setResultsMap(next);
       },
-      (err) => console.warn('gameResults listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('gameResults listener warning:', err);
+      }
     );
 
     return () => {
+      active = false;
       unsubOverrides();
       unsubResults();
     };
-  }, []);
+  }, [user?.uid]);
 
   useEffect(() => {
-    const uid = user?.uid || auth.currentUser?.uid;
-    if (!auth.currentUser || !uid) return;
+    const uid = user?.uid;
+    if (!uid || auth.currentUser?.uid !== uid) return;
+    let active = true;
     const q = query(collection(db, 'bets'), where('userId', '==', uid));
     const unsub = onSnapshot(
       q,
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         const list = snap.docs
           .map((d) => normalizeBet(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         setMyBets(list);
       },
-      (err) => console.warn('bets listener warning:', err)
+      (err) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        console.warn('bets listener warning:', err);
+      }
     );
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [user?.uid]);
 
   const activeSpec = getGameSpecByInterval(activeInterval);

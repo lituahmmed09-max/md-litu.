@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { onAuthStateChanged, signOut, type User as FirebaseUser } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -24,7 +24,16 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { auth, db } from './lib/firebase';
+import {
+  auth,
+  clearPendingExpectedEmail,
+  db,
+  getPendingExpectedEmail,
+  isExplicitSignOutMarked,
+  markExplicitSignOut,
+  performExplicitSignOut,
+  setPendingAuthError,
+} from './lib/firebase';
 import {
   AVATAR_PRESETS,
   BRAND_LOGO_URL,
@@ -33,8 +42,9 @@ import {
   formatLocalTime,
   generateNumericUid,
   generateUserInviteCode,
+  isOwnerAdminEmail,
+  normalizeEmail,
   normalizeUserProfile,
-  OWNER_EMAIL,
   safeToDate,
 } from './lib/constants';
 import {
@@ -85,6 +95,8 @@ function RwinWorkspace() {
   const [walletDoc, setWalletDoc] = useState<WalletDoc | null>(null);
   const [withdrawalAccounts, setWithdrawalAccounts] = useState<WithdrawalAccountDoc[]>([]);
   const [profileLoading, setProfileLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryCounter, setRetryCounter] = useState(0);
 
   const [appConfig, setAppConfig] = useState<AppConfigDoc>(DEFAULT_APP_CONFIG);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodDoc[]>([]);
@@ -113,6 +125,45 @@ function RwinWorkspace() {
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
+      if (u && isExplicitSignOutMarked()) {
+        // Explicit sign-out is active: never auto-sign back into a cached Firebase session
+        setFirebaseUser(null);
+        setRawProfile(null);
+        setWalletDoc(null);
+        setWithdrawalAccounts([]);
+        setNotifications([]);
+        setIsAdminDocConfirmed(false);
+        setProfileLoading(false);
+        setLoadError(null);
+        setOwnerMode(false);
+        setAuthReady(true);
+        void signOut(auth).catch(() => {});
+        return;
+      }
+
+      if (u) {
+        const expectedEmail = getPendingExpectedEmail();
+        const actualEmail = normalizeEmail(u.email);
+        if (expectedEmail && actualEmail !== expectedEmail) {
+          const msg = `Gmail mismatch: signed in as ${actualEmail || 'unknown'}, expected ${expectedEmail}. Signed out for safety.`;
+          markExplicitSignOut();
+          clearPendingExpectedEmail();
+          setPendingAuthError(msg);
+          setFirebaseUser(null);
+          setRawProfile(null);
+          setWalletDoc(null);
+          setWithdrawalAccounts([]);
+          setNotifications([]);
+          setIsAdminDocConfirmed(false);
+          setProfileLoading(false);
+          setLoadError(null);
+          setOwnerMode(false);
+          setAuthReady(true);
+          void signOut(auth).catch(() => {});
+          return;
+        }
+      }
+
       setFirebaseUser(u);
       setAuthReady(true);
       if (!u) {
@@ -122,8 +173,10 @@ function RwinWorkspace() {
         setNotifications([]);
         setIsAdminDocConfirmed(false);
         setProfileLoading(false);
+        setLoadError(null);
         setOwnerMode(false);
       } else {
+        setLoadError(null);
         setProfileLoading(true);
       }
     });
@@ -133,32 +186,45 @@ function RwinWorkspace() {
   // Core parallel listeners (`users/{uid}`, `wallets/{uid}`, `settings/app_config`, `games`, `users/{uid}/withdrawalAccounts`, `adminUsers/{uid}`)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
+    if (!auth.currentUser || auth.currentUser.uid !== firebaseUser.uid) return;
 
     const uid = firebaseUser.uid;
-    const email = (firebaseUser.email || '').toLowerCase();
+    const email = normalizeEmail(firebaseUser.email);
+    let active = true;
+    let userLoaded = false;
+    let walletLoaded = false;
 
-    // Non-blocking fallback so slow network never freezes the screen on "Loading RWIN workspace..."
-    const fastOpenTimer = window.setTimeout(() => {
-      setRawProfile((prev) => prev || normalizeUserProfile(uid, { email, country: 'BD' }, email));
-      setProfileLoading(false);
-    }, 850);
+    const maybeFinishLoading = () => {
+      if (!active) return;
+      if (userLoaded && walletLoaded) {
+        window.clearTimeout(loadTimeoutTimer);
+        setProfileLoading(false);
+      }
+    };
+
+    const loadTimeoutTimer = window.setTimeout(() => {
+      if (!active || auth.currentUser?.uid !== uid) return;
+      if (!userLoaded || !walletLoaded) {
+        setLoadError('Taking too long to load your profile or wallet. Please retry or log out.');
+        setProfileLoading(false);
+      }
+    }, 8000);
 
     const unsubUser = onSnapshot(
       doc(db, 'users', uid),
       (snap) => {
-        window.clearTimeout(fastOpenTimer);
+        if (!active || auth.currentUser?.uid !== uid) return;
         if (snap.exists()) {
           const normalized = normalizeUserProfile(uid, snap.data() as Record<string, unknown>, email);
           setRawProfile(normalized);
           if (normalized.language) {
             setLanguage(normalized.language);
           }
-          setProfileLoading(false);
+          setLoadError(null);
+          userLoaded = true;
+          maybeFinishLoading();
         } else {
-          // Optimistically unlock UI while creating missing user & wallet docs with exact Android schema
-          setRawProfile(normalizeUserProfile(uid, { email, country: 'BD' }, email));
-          setProfileLoading(false);
-
+          if (isExplicitSignOutMarked()) return;
           const numericUid = generateNumericUid();
           const ownCode = generateUserInviteCode();
           const rawName = (email.split('@')[0] || 'Player').replace(/[^a-zA-Z0-9_ ]/g, '').slice(0, 20);
@@ -200,13 +266,28 @@ function RwinWorkspace() {
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             }),
-          ]).catch((err) => console.warn('Profile/wallet bootstrap skipped:', err));
+          ])
+            .then(() => {
+              if (!active || auth.currentUser?.uid !== uid) return;
+              userLoaded = true;
+              walletLoaded = true;
+              setLoadError(null);
+              maybeFinishLoading();
+            })
+            .catch((err) => {
+              if (!active || auth.currentUser?.uid !== uid) return;
+              window.clearTimeout(loadTimeoutTimer);
+              const msg = err instanceof Error ? err.message : 'Unable to initialize profile.';
+              setLoadError(`[profile] ${msg}`);
+              setProfileLoading(false);
+            });
         }
       },
       (err) => {
-        window.clearTimeout(fastOpenTimer);
-        console.warn('users snapshot warning:', err);
-        setRawProfile((prev) => prev || normalizeUserProfile(uid, { email, country: 'BD' }, email));
+        if (!active || !auth.currentUser || auth.currentUser.uid !== uid) return;
+        window.clearTimeout(loadTimeoutTimer);
+        const msg = err instanceof Error ? err.message : 'Unable to load user profile.';
+        setLoadError(`[profile] ${msg}`);
         setProfileLoading(false);
       }
     );
@@ -214,57 +295,79 @@ function RwinWorkspace() {
     const unsubWallet = onSnapshot(
       doc(db, 'wallets', uid),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         if (snap.exists()) {
           setWalletDoc(normalizeWalletDoc(uid, snap.data() as Record<string, unknown>));
         } else {
           setWalletDoc(null);
         }
+        walletLoaded = true;
+        maybeFinishLoading();
       },
-      (err) => console.warn('wallets snapshot warning:', err)
+      (err) => {
+        if (!active || !auth.currentUser || auth.currentUser.uid !== uid) return;
+        window.clearTimeout(loadTimeoutTimer);
+        const msg = err instanceof Error ? err.message : 'Unable to load wallet.';
+        setLoadError(`[wallet] ${msg}`);
+        setProfileLoading(false);
+      }
     );
 
     const unsubWithdrawalAccounts = onSnapshot(
       collection(db, 'users', uid, 'withdrawalAccounts'),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         setWithdrawalAccounts(
           snap.docs
             .map((d) => normalizeWithdrawalAccount(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         );
       },
-      (err) => console.warn('withdrawalAccounts snapshot warning:', err)
+      (err) => {
+        if (!active || !auth.currentUser || auth.currentUser.uid !== uid) return;
+        console.warn('withdrawalAccounts snapshot warning:', err);
+      }
     );
 
     const unsubAppConfig = onSnapshot(
       doc(db, 'settings', 'app_config'),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         if (snap.exists()) {
           setAppConfig(normalizeAppConfig(snap.data() as Record<string, unknown>));
         }
       },
-      (err) => console.warn('settings/app_config snapshot warning:', err)
+      (err) => {
+        if (!active || !auth.currentUser || auth.currentUser.uid !== uid) return;
+        console.warn('settings/app_config snapshot warning:', err);
+      }
     );
 
     const unsubGames = onSnapshot(
       collection(db, 'games'),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         const map: Record<string, Record<string, unknown>> = {};
         snap.docs.forEach((d) => {
           map[d.id] = d.data() as Record<string, unknown>;
         });
         setGamesConfig(map);
       },
-      (err) => console.warn('games snapshot warning:', err)
+      (err) => {
+        if (!active || !auth.currentUser || auth.currentUser.uid !== uid) return;
+        console.warn('games snapshot warning:', err);
+      }
     );
 
     const unsubAdminUser = onSnapshot(
       doc(db, 'adminUsers', uid),
       (snap) => {
+        if (!active || auth.currentUser?.uid !== uid) return;
         if (snap.exists()) {
           setIsAdminDocConfirmed(true);
         } else {
           setIsAdminDocConfirmed(false);
-          if (email === OWNER_EMAIL.toLowerCase()) {
+          if (isOwnerAdminEmail(email)) {
             void setDoc(doc(db, 'adminUsers', uid), {
               uid,
               email,
@@ -276,13 +379,15 @@ function RwinWorkspace() {
         }
       },
       (err) => {
+        if (!active || !auth.currentUser || auth.currentUser.uid !== uid) return;
         setIsAdminDocConfirmed(false);
         console.warn('adminUsers snapshot warning:', err);
       }
     );
 
     return () => {
-      window.clearTimeout(fastOpenTimer);
+      active = false;
+      window.clearTimeout(loadTimeoutTimer);
       unsubUser();
       unsubWallet();
       unsubWithdrawalAccounts();
@@ -290,48 +395,59 @@ function RwinWorkspace() {
       unsubGames();
       unsubAdminUser();
     };
-  }, [authReady, firebaseUser]);
+  }, [authReady, firebaseUser, retryCounter]);
 
   // Deferred background listeners for secondary feeds & payment channels (non-blocking)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
+    if (!auth.currentUser || auth.currentUser.uid !== firebaseUser.uid) return;
 
+    const uid = firebaseUser.uid;
     let cancelled = false;
     let unsubs: (() => void)[] = [];
 
     const timer = window.setTimeout(() => {
-      if (cancelled) return;
+      if (cancelled || !auth.currentUser || auth.currentUser.uid !== uid) return;
       const unsubPaymentMethods = onSnapshot(
         collection(db, 'paymentMethods'),
         (snap) => {
+          if (cancelled || auth.currentUser?.uid !== uid) return;
           setPaymentMethods(
             snap.docs.map((d) => normalizePaymentMethod(d.id, d.data() as Record<string, unknown>))
           );
         },
-        (err) => console.warn('paymentMethods snapshot warning:', err)
+        (err) => {
+          if (cancelled || !auth.currentUser || auth.currentUser.uid !== uid) return;
+          console.warn('paymentMethods snapshot warning:', err);
+        }
       );
 
       const unsubPromos = onSnapshot(
         collection(db, 'promotions'),
         (snap) => {
+          if (cancelled || auth.currentUser?.uid !== uid) return;
           const list = snap.docs
             .map((d) => normalizePromotion(d.id, d.data() as Record<string, unknown>))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
           setPromotions(list);
         },
-        (err) => console.warn('promotions snapshot warning:', err)
+        (err) => {
+          if (cancelled || !auth.currentUser || auth.currentUser.uid !== uid) return;
+          console.warn('promotions snapshot warning:', err);
+        }
       );
 
       const unsubNotifications = onSnapshot(
-        query(collection(db, 'notifications'), where('userId', '==', firebaseUser.uid)),
+        query(collection(db, 'notifications'), where('userId', '==', uid)),
         (snap) => {
+          if (cancelled || auth.currentUser?.uid !== uid) return;
           setNotifications(
             snap.docs
               .map((d) => {
                 const r = d.data() as Record<string, unknown>;
                 return {
                   id: d.id,
-                  userId: String(r.userId || firebaseUser.uid),
+                  userId: String(r.userId || uid),
                   title: String(r.title || 'Notification'),
                   message: String(r.message || ''),
                   type: String(r.type || 'INFO'),
@@ -342,31 +458,42 @@ function RwinWorkspace() {
               .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
           );
         },
-        (err) => console.warn('notifications snapshot warning:', err)
+        (err) => {
+          if (cancelled || !auth.currentUser || auth.currentUser.uid !== uid) return;
+          console.warn('notifications snapshot warning:', err);
+        }
       );
 
       const unsubWinningFeed = onSnapshot(
         collection(db, 'winningFeed'),
         (snap) => {
+          if (cancelled || auth.currentUser?.uid !== uid) return;
           setWinningFeedItems(
             snap.docs
               .map((d) => normalizeWinningFeedItem(d.id, d.data() as Record<string, unknown>))
               .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt.localeCompare(a.updatedAt))
           );
         },
-        (err) => console.warn('winningFeed snapshot warning:', err)
+        (err) => {
+          if (cancelled || !auth.currentUser || auth.currentUser.uid !== uid) return;
+          console.warn('winningFeed snapshot warning:', err);
+        }
       );
 
       const unsubLeaderboard = onSnapshot(
         collection(db, 'leaderboard'),
         (snap) => {
+          if (cancelled || auth.currentUser?.uid !== uid) return;
           setLeaderboardItems(
             snap.docs
               .map((d) => normalizeLeaderboardEntry(d.id, d.data() as Record<string, unknown>))
               .sort((a, b) => b.todayTradeVolume - a.todayTradeVolume || b.fullBalance - a.fullBalance)
           );
         },
-        (err) => console.warn('leaderboard snapshot warning:', err)
+        (err) => {
+          if (cancelled || !auth.currentUser || auth.currentUser.uid !== uid) return;
+          console.warn('leaderboard snapshot warning:', err);
+        }
       );
 
       unsubs = [unsubPaymentMethods, unsubPromos, unsubNotifications, unsubWinningFeed, unsubLeaderboard];
@@ -377,7 +504,7 @@ function RwinWorkspace() {
       window.clearTimeout(timer);
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, firebaseUser]);
+  }, [authReady, firebaseUser, retryCounter]);
 
   const userProfile = useMemo(() => {
     if (!rawProfile) return null;
@@ -425,18 +552,61 @@ function RwinWorkspace() {
     return <AuthScreen initialRefCode={initialRefCode} onAuthComplete={() => setProfileLoading(true)} />;
   }
 
-  if (profileLoading || !userProfile) {
+  if (profileLoading) {
     return (
-      <div className="min-h-screen bg-[#F6F7FB] flex items-center justify-center">
-        <div className="bg-white rounded-2xl border border-slate-200 px-6 py-4 text-sm font-semibold text-slate-700">
-          Loading RWIN workspace...
+      <div className="min-h-screen bg-[#F6F7FB] flex items-center justify-center p-4">
+        <div className="bg-white rounded-2xl border border-slate-200 px-6 py-4 flex items-center gap-3 text-sm font-semibold text-slate-700 shadow-xs">
+          <div className="w-4 h-4 rounded-full border-2 border-[#EAB308] border-t-transparent animate-spin" />
+          <span>Loading RWIN workspace...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !userProfile) {
+    return (
+      <div className="min-h-screen bg-[#F6F7FB] flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-extrabold text-slate-900">Unable to Load Account Data</h2>
+            <p className="text-xs text-slate-500 font-mono break-all">
+              Gmail: {firebaseUser.email || 'Unknown'} · Auth UID: {firebaseUser.uid}
+            </p>
+          </div>
+          <div className="rounded-2xl bg-red-50 border border-red-200 px-4 py-3 text-xs font-medium text-red-700 break-words">
+            {loadError || 'Profile or wallet data could not be loaded.'}
+          </div>
+          <div className="flex gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setLoadError(null);
+                setProfileLoading(true);
+                setRetryCounter((c) => c + 1);
+              }}
+              className="flex-1 h-11 rounded-xl font-bold text-xs text-slate-950"
+              style={{ background: 'linear-gradient(135deg, #FACC15 0%, #D99B00 100%)' }}
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void performExplicitSignOut();
+              }}
+              className="flex-1 h-11 rounded-xl border border-red-200 bg-white hover:bg-red-50 text-[#DC2626] text-xs font-bold"
+            >
+              Log out
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
   const isOwner =
-    userProfile.email.toLowerCase() === OWNER_EMAIL.toLowerCase() ||
+    isOwnerAdminEmail(userProfile.email) ||
+    isOwnerAdminEmail(firebaseUser.email) ||
     userProfile.role === 'SUPER_ADMIN' ||
     isAdminDocConfirmed;
 
