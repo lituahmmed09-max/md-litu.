@@ -71,6 +71,7 @@ import { RewardsAndVip } from './components/RewardsAndVip';
 import { PromotionScreen } from './components/PromotionScreen';
 import { AccountAndSettings } from './components/AccountAndSettings';
 import { OwnerConsole } from './components/owner/OwnerConsole';
+import { SignalOverlayPanel } from './components/SignalOverlayPanel';
 import type {
   AppConfigDoc,
   LanguageCode,
@@ -88,7 +89,22 @@ import type {
 
 type AppTab = 'home' | 'activity' | 'wingo' | 'wallet' | 'rewards' | 'promo' | 'account';
 
+function detectSignalRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname.toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  const hash = window.location.hash.toLowerCase();
+  return (
+    path === '/signal' ||
+    path.startsWith('/signal/') ||
+    params.get('mode') === 'signal' ||
+    params.get('signal') === '1' ||
+    hash.includes('signal')
+  );
+}
+
 function RwinWorkspace() {
+  const [isSignalRoute, setIsSignalRoute] = useState<boolean>(() => detectSignalRoute());
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [rawProfile, setRawProfile] = useState<UserProfile | null>(null);
@@ -121,6 +137,16 @@ function RwinWorkspace() {
   const initialRefCode = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
     return (params.get('ref') || '').trim().toUpperCase();
+  }, []);
+
+  useEffect(() => {
+    const syncRoute = () => setIsSignalRoute(detectSignalRoute());
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+    };
   }, []);
 
   useEffect(() => {
@@ -549,7 +575,18 @@ function RwinWorkspace() {
   }
 
   if (!firebaseUser) {
-    return <AuthScreen initialRefCode={initialRefCode} onAuthComplete={() => setProfileLoading(true)} />;
+    return (
+      <>
+        <AuthScreen initialRefCode={initialRefCode} onAuthComplete={() => setProfileLoading(true)} />
+        {isSignalRoute && (
+          <SignalOverlayPanel
+            activeInterval={wingoInterval}
+            onChangeInterval={setWingoInterval}
+            authUid={null}
+          />
+        )}
+      </>
+    );
   }
 
   if (profileLoading) {
@@ -1019,6 +1056,14 @@ function RwinWorkspace() {
             </button>
           </div>
         </div>
+      )}
+
+      {isSignalRoute && (
+        <SignalOverlayPanel
+          activeInterval={wingoInterval}
+          onChangeInterval={setWingoInterval}
+          authUid={firebaseUser.uid}
+        />
       )}
     </div>
   );

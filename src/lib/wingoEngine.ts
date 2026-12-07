@@ -348,3 +348,104 @@ export function getRecentClosedPeriods(
   }
   return result;
 }
+
+export interface WingoMarketSignal {
+  periodId: string;
+  predictedSize: WingoSize;
+  predictedNumber: number;
+  confidence: number;
+  reason: string;
+}
+
+export function analyzeWingoMarketTrend(
+  closedHistoryDesc: ResolvedWingoOutcome[],
+  targetPeriodId: string
+): WingoMarketSignal {
+  const windowSlice = closedHistoryDesc.slice(0, 30);
+  if (windowSlice.length === 0) {
+    const hash = sha256Bytes(`SIGNAL_FALLBACK|${targetPeriodId}`);
+    const num = hash[0] % 10;
+    return {
+      periodId: targetPeriodId,
+      predictedSize: sizeResultForNumber(num),
+      predictedNumber: num,
+      confidence: 65,
+      reason: 'Baseline Trend',
+    };
+  }
+
+  let bigCount = 0;
+  let smallCount = 0;
+  const digitFreq = new Array<number>(10).fill(0);
+  const digitLastSeen = new Array<number>(10).fill(windowSlice.length + 1);
+
+  windowSlice.forEach((item, idx) => {
+    const n = Math.max(0, Math.min(9, Math.trunc(item.winningNumber)));
+    if (n >= 5) bigCount += 1;
+    else smallCount += 1;
+    digitFreq[n] += 1;
+    if (digitLastSeen[n] > idx) {
+      digitLastSeen[n] = idx;
+    }
+  });
+
+  // Measure current consecutive BIG or SMALL streak from most recent closed round
+  const latestSize = windowSlice[0].sizeResult;
+  let streak = 0;
+  for (const item of windowSlice) {
+    if (item.sizeResult === latestSize) streak += 1;
+    else break;
+  }
+
+  let predictedSize: WingoSize;
+  let reason: string;
+  let confidence: number;
+
+  if (streak >= 3) {
+    predictedSize = latestSize === 'BIG' ? 'SMALL' : 'BIG';
+    reason = `${latestSize} Streak (${streak}x) Reversal`;
+    confidence = Math.min(88, 68 + streak * 4);
+  } else if (Math.abs(bigCount - smallCount) >= 5) {
+    predictedSize = bigCount > smallCount ? 'SMALL' : 'BIG';
+    reason = 'Ratio Rebalance';
+    confidence = Math.min(84, 66 + Math.abs(bigCount - smallCount) * 2);
+  } else {
+    // Follow short momentum or alternating pattern
+    const prevSize = windowSlice[1]?.sizeResult;
+    if (prevSize && prevSize !== latestSize) {
+      predictedSize = prevSize;
+      reason = 'Alternating Pattern';
+      confidence = 71;
+    } else {
+      predictedSize = latestSize;
+      reason = 'Momentum Follow';
+      confidence = 69;
+    }
+  }
+
+  // Pick strongest candidate digit inside predictedSize (balancing missing gap + low recent count)
+  const candidates = predictedSize === 'BIG' ? [5, 6, 7, 8, 9] : [0, 1, 2, 3, 4];
+  const digest = sha256Bytes(`TREND_TIEBREAK|${targetPeriodId}`);
+  let bestDigit = candidates[0];
+  let bestScore = -Infinity;
+
+  candidates.forEach((d, idx) => {
+    const missingGap = digitLastSeen[d];
+    const scarcity = windowSlice.length - digitFreq[d];
+    const tieBreak = (digest[idx % digest.length] % 10) * 0.05;
+    const score = missingGap * 1.4 + scarcity * 0.6 + tieBreak;
+    if (score > bestScore) {
+      bestScore = score;
+      bestDigit = d;
+    }
+  });
+
+  return {
+    periodId: targetPeriodId,
+    predictedSize,
+    predictedNumber: bestDigit,
+    confidence,
+    reason,
+  };
+}
+
