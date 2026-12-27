@@ -617,6 +617,10 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
     e.preventDefault();
     setWithdrawMsg(null);
 
+    if (!auth.currentUser || auth.currentUser.uid !== user.uid) {
+      setWithdrawMsg({ type: 'err', text: 'Session expired. Please sign in again.' });
+      return;
+    }
     if (!activeWithdrawChannel) {
       setWithdrawMsg({ type: 'err', text: 'Withdrawal channel unavailable.' });
       return;
@@ -717,14 +721,21 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
           });
         }
 
+        const safeAccountLabel = (
+          chosenAcc.accountLabel ||
+          uData.lockedWalletFullName ||
+          uData.nickname ||
+          'Payout Account'
+        ).trim();
+
         const wdRef = doc(collection(db, 'withdrawals'));
         tx.set(wdRef, {
           userId: user.uid,
           userDisplayName: uData.nickname,
           country: uData.country,
           method: activeWithdrawChannel.androidMethod,
-          accountNumber: chosenAcc.accountNumber,
-          accountLabel: chosenAcc.accountLabel || '',
+          accountNumber: chosenAcc.accountNumber.trim(),
+          accountLabel: safeAccountLabel,
           orderNumber,
           amount: localAmount,
           ...(isWithdrawUsdt ? { usdAmount, exchangeRate: usdtWdRate } : {}),
@@ -742,15 +753,6 @@ export const WalletCenter: React.FC<WalletCenterProps> = ({
           balanceAfter: totalAfter,
           referenceId: wdRef.id,
           note: `Withdrawal ${orderNumber} (${activeWithdrawChannel.label})`,
-          createdAt: serverTimestamp(),
-        });
-
-        tx.set(doc(collection(db, 'notifications')), {
-          userId: user.uid,
-          title: 'Withdrawal Requested',
-          message: `Your withdrawal ${orderNumber} of ${formatCurrency(localAmount, uData.country)} is pending review.`,
-          type: 'WITHDRAWAL',
-          read: false,
           createdAt: serverTimestamp(),
         });
       });
